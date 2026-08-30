@@ -96,6 +96,10 @@ class VideoPromptWorkflow:
 
     @staticmethod
     def _compose(shot: dict[str, Any]) -> str:
-        return (f"基于输入定帧；{shot.get('motion', '缓慢推近')}；时长 "
-                f"{shot.get('duration_seconds', 5)} 秒；动作："
-                f"{shot.get('action', '人物完成一个有因果意义的动作')}。")
+        return (f"基于输入定帧；景别：{shot.get('framing', '中近景')}；"
+                f"镜头运动：{shot.get('motion', '缓慢推近')}；"
+                f"时长 {shot.get('duration_seconds', 5)} 秒；"
+                f"动作：{shot.get('action', '人物完成一个有因果意义的动作')}；"
+                f"情绪变化：{shot.get('emotion', '情绪自然递进')}；"
+                f"衔接：{shot.get('continuity', '保持人物身份、服装和光线连续')}；"
+                f"负面约束：{shot.get('negative', '无闪烁、无跳帧、无肢体畸变、无文字水印')}。")

@@ -16,6 +16,9 @@ Rust trusted capability / story-runtime 承担。
 provider intent，不代表项目内置任何 API 密钥或绕过 Rust provider。生产环境由 Rust
 根据已配置、已授权且有价格目录的 route 执行。
 
+镜头 prompt 显式保留景别、镜头运动、动作因果、情绪递进、跨镜连续性和负面约束；
+这些字段只影响 provider-neutral 请求文本，不赋予 Agent 文件、网络、凭据或媒体执行权限。
+
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
 ```

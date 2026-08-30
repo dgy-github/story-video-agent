@@ -31,6 +31,14 @@ class VideoWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow.build_request("artifact://sha256/" + "a" * 64, [], {})
 
+    def test_prompt_carries_shot_emotion_continuity_and_negative_constraints(self):
+        request = VideoPromptWorkflow("video-project-1").build_request(
+            "artifact://sha256/" + "a" * 64, ["scene:1"],
+            {"framing": "特写", "emotion": "迟疑转为决绝", "continuity": "红围巾保持在左肩",
+             "negative": "无闪烁、无跳帧"})
+        for expected in ("特写", "迟疑转为决绝", "红围巾保持在左肩", "无闪烁、无跳帧"):
+            self.assertIn(expected, request["prompt"])
+
     def test_pipeline_requires_quality_gate_before_fine_generation(self):
         workflow = VideoPromptWorkflow("video-project-1")
         result = workflow.build_pipeline("artifact://sha256/" + "a" * 64,
