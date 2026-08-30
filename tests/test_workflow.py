@@ -21,7 +21,7 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertEqual(request["schema"], "video-generation-request/v1")
         self.assertEqual(len(workflow.requests), 1)
         self.assertIn("横向跟拍", request["prompt"])
-        schema_path = Path(__file__).parents[3] / "contracts/media-agent/video-generation-request-v1.json"
+        schema_path = Path(__file__).parents[1] / "contracts/media-agent/video-generation-request-v1.json"
         jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(request)
 
     def test_untrusted_paths_and_missing_story_spans_fail_closed(self):
