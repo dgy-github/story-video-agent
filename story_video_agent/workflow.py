@@ -40,7 +40,8 @@ class VideoPromptWorkflow:
         if crop_end <= crop_start_seconds or crop_end > coarse_duration_seconds:
             raise ValueError("crop range must be inside coarse duration")
         coarse_request = self._append(image_artifact_ref, story_spans,
-                                      self._compose({**shot, "duration_seconds": coarse_duration_seconds}))
+                                      self._compose({**shot, "duration_seconds": coarse_duration_seconds}),
+                                      "coarse")
         coarse = {"stage": "coarse_generation", "provider": coarse_provider,
                   "model": coarse_model, "request": coarse_request}
         crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
@@ -54,7 +55,8 @@ class VideoPromptWorkflow:
         fine = None
         if assessment["passed"]:
             fine_request = self._append(image_artifact_ref, story_spans,
-                                        self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}))
+                                        self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}),
+                                        "fine")
             fine = {"stage": "fine_generation", "provider": fine_provider,
                     "model": fine_model, "source_request_id": coarse_request["request_id"],
                     "request": fine_request}
@@ -66,13 +68,16 @@ class VideoPromptWorkflow:
         if not provider.strip() or not model.strip() or len(provider) > 64 or len(model) > 128:
             raise ValueError("provider route is invalid")
 
-    def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str):
+    def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str,
+                generation_tier: str | None = None):
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         request = {"schema": "video-generation-request/v1", "project_id": self.project_id,
                    "image_artifact_ref": image_artifact_ref, "story_spans": list(story_spans),
                    "prompt": prompt,
                    "request_id": f"vid_{uuid4().hex}"}
+        if generation_tier is not None:
+            request["generation_tier"] = generation_tier
         self._requests.append(request)
         return dict(request)
 
