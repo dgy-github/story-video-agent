@@ -30,3 +30,17 @@ class VideoWorkflowTests(unittest.TestCase):
             workflow.build_request("C:/secret/image.png", ["scene:1"], {})
         with self.assertRaises(ValueError):
             workflow.build_request("artifact://sha256/" + "a" * 64, [], {})
+
+    def test_pipeline_requires_quality_gate_before_fine_generation(self):
+        workflow = VideoPromptWorkflow("video-project-1")
+        result = workflow.build_pipeline("artifact://sha256/" + "a" * 64,
+                                         ["scene:1"], {"motion": "跟拍"},
+                                         quality={"score": 0.9})
+        self.assertEqual([stage["stage"] for stage in result["stages"]],
+                         ["coarse_generation", "crop", "supplement", "quality_assessment"])
+        self.assertEqual(result["fine_request"]["stage"], "fine_generation")
+
+    def test_pipeline_stops_when_quality_fails(self):
+        result = VideoPromptWorkflow("video-project-1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {}, quality={"score": 0.5})
+        self.assertIsNone(result["fine_request"])
