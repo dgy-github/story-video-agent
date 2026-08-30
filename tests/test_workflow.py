@@ -39,6 +39,8 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertEqual([stage["stage"] for stage in result["stages"]],
                          ["coarse_generation", "crop", "supplement", "quality_assessment"])
         self.assertEqual(result["fine_request"]["stage"], "fine_generation")
+        self.assertEqual(result["stages"][0]["provider"], "aliyun")
+        self.assertEqual(result["fine_request"]["provider"], "kling")
         schema_path = Path(__file__).parents[1] / "contracts/media-agent/video-generation-request-v1.json"
         validator = jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")))
         validator.validate(result["stages"][0]["request"])

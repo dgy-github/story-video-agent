@@ -25,9 +25,15 @@ class VideoPromptWorkflow:
                        shot: dict[str, Any], *, coarse_duration_seconds: int = 5,
                        crop_start_seconds: int = 0, crop_end_seconds: int | None = None,
                        missing_segments: list[dict[str, Any]] | None = None,
-                       quality: dict[str, Any] | None = None) -> dict[str, Any]:
+                       quality: dict[str, Any] | None = None,
+                       coarse_provider: str = "aliyun",
+                       coarse_model: str = "wan",
+                       fine_provider: str = "kling",
+                       fine_model: str = "kling-video") -> dict[str, Any]:
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
+        self._validate_route(coarse_provider, coarse_model)
+        self._validate_route(fine_provider, fine_model)
         if coarse_duration_seconds < 1 or crop_start_seconds < 0:
             raise ValueError("invalid coarse duration or crop start")
         crop_end = crop_end_seconds or coarse_duration_seconds
@@ -35,7 +41,8 @@ class VideoPromptWorkflow:
             raise ValueError("crop range must be inside coarse duration")
         coarse_request = self._append(image_artifact_ref, story_spans,
                                       self._compose({**shot, "duration_seconds": coarse_duration_seconds}))
-        coarse = {"stage": "coarse_generation", "request": coarse_request}
+        coarse = {"stage": "coarse_generation", "provider": coarse_provider,
+                  "model": coarse_model, "request": coarse_request}
         crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
                 "start_seconds": crop_start_seconds, "end_seconds": crop_end}
         supplement = {"stage": "supplement", "source_request_id": coarse_request["request_id"],
@@ -48,10 +55,16 @@ class VideoPromptWorkflow:
         if assessment["passed"]:
             fine_request = self._append(image_artifact_ref, story_spans,
                                         self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}))
-            fine = {"stage": "fine_generation", "source_request_id": coarse_request["request_id"],
+            fine = {"stage": "fine_generation", "provider": fine_provider,
+                    "model": fine_model, "source_request_id": coarse_request["request_id"],
                     "request": fine_request}
         return {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
                 "stages": [coarse, crop, supplement, assessment], "fine_request": fine}
+
+    @staticmethod
+    def _validate_route(provider: str, model: str) -> None:
+        if not provider.strip() or not model.strip() or len(provider) > 64 or len(model) > 128:
+            raise ValueError("provider route is invalid")
 
     def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str):
         self._validate_ref(image_artifact_ref)

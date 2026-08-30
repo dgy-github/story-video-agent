@@ -12,6 +12,10 @@ Rust trusted capability / story-runtime 承担。
 本地路径，不覆盖已有视频产物。裁剪、补段和质量评估在这里仅形成计划，实际媒体处理、
 供应商调用、费用控制和不可变产物存储仍由可信 Rust 能力执行。
 
+默认路由计划为 `aliyun/wan` 粗生成和 `kling/kling-video` 精生成；这只是可审计的
+provider intent，不代表项目内置任何 API 密钥或绕过 Rust provider。生产环境由 Rust
+根据已配置、已授权且有价格目录的 route 执行。
+
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
 ```
