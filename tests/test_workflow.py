@@ -72,6 +72,20 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertIsNone(result["fine_request"])
         self.assertTrue(result["stages"][-1]["failures"])
 
+    def test_quality_failure_selects_the_earliest_repair_stage(self):
+        result = VideoPromptWorkflow("video-project-1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {},
+            quality={"story_alignment": .5, "identity_consistency": .9,
+                     "motion_quality": .9, "continuity": .9, "artifact_free": .9},
+        )
+        self.assertEqual(result["stages"][-1]["retry_stage"], "crop")
+        result = VideoPromptWorkflow("video-project-1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {},
+            quality={"story_alignment": .9, "identity_consistency": .5,
+                     "motion_quality": .9, "continuity": .9, "artifact_free": .9},
+        )
+        self.assertEqual(result["stages"][-1]["retry_stage"], "coarse_generation")
+
     def test_supplement_plan_is_typed_and_invalid_segments_fail_closed(self):
         workflow = VideoPromptWorkflow("video-project-1")
         result = workflow.build_pipeline(
