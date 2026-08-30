@@ -71,3 +71,17 @@ class VideoWorkflowTests(unittest.TestCase):
             "artifact://sha256/" + "a" * 64, ["scene:1"], {})
         self.assertIsNone(result["fine_request"])
         self.assertTrue(result["stages"][-1]["failures"])
+
+    def test_supplement_plan_is_typed_and_invalid_segments_fail_closed(self):
+        workflow = VideoPromptWorkflow("video-project-1")
+        result = workflow.build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {},
+            missing_segments=[{"purpose": "补一个关门动作", "duration_seconds": 2,
+                               "story_spans": ["scene:1:beat:3"]}],
+        )
+        supplement = result["stages"][2]["segments"][0]
+        self.assertEqual(supplement["segment_id"], "supplement_1")
+        self.assertEqual(supplement["duration_seconds"], 2.0)
+        with self.assertRaises(ValueError):
+            workflow.build_pipeline("artifact://sha256/" + "a" * 64, ["scene:1"], {},
+                                    missing_segments=[{"purpose": "", "duration_seconds": 2}])

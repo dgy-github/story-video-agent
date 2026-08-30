@@ -41,6 +41,7 @@ class VideoPromptWorkflow:
         crop_end = crop_end_seconds or coarse_duration_seconds
         if crop_end <= crop_start_seconds or crop_end > coarse_duration_seconds:
             raise ValueError("crop range must be inside coarse duration")
+        supplements = self._validate_missing_segments(missing_segments or [])
         coarse_request = self._append(image_artifact_ref, story_spans,
                                       self._compose({**shot, "duration_seconds": coarse_duration_seconds}),
                                       "coarse")
@@ -49,7 +50,7 @@ class VideoPromptWorkflow:
         crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
                 "start_seconds": crop_start_seconds, "end_seconds": crop_end}
         supplement = {"stage": "supplement", "source_request_id": coarse_request["request_id"],
-                      "segments": list(missing_segments or [])}
+                      "segments": supplements}
         assessment = {"stage": "quality_assessment", **assess_video_quality(quality),
                       "source_request_id": coarse_request["request_id"]}
         fine = None
@@ -67,6 +68,25 @@ class VideoPromptWorkflow:
     def _validate_route(provider: str, model: str) -> None:
         if not provider.strip() or not model.strip() or len(provider) > 64 or len(model) > 128:
             raise ValueError("provider route is invalid")
+
+    @staticmethod
+    def _validate_missing_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Normalize supplement intents without pretending to render media."""
+        normalized = []
+        for index, segment in enumerate(segments):
+            if not isinstance(segment, dict):
+                raise ValueError("missing segment must be an object")
+            purpose = str(segment.get("purpose", "")).strip()
+            duration = segment.get("duration_seconds")
+            if not purpose or not isinstance(duration, (int, float)) or isinstance(duration, bool):
+                raise ValueError("missing segment requires purpose and duration_seconds")
+            if duration <= 0 or duration > 30:
+                raise ValueError("supplement duration must be between 0 and 30 seconds")
+            normalized.append({"segment_id": str(segment.get("segment_id", f"supplement_{index + 1}")),
+                               "purpose": purpose, "duration_seconds": float(duration),
+                               "story_spans": list(segment.get("story_spans", [])),
+                               "acceptance": str(segment.get("acceptance", "动作连续且无视觉伪影"))})
+        return normalized
 
     def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str,
                 generation_tier: str | None = None):
