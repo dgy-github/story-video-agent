@@ -19,6 +19,10 @@ provider intent，不代表项目内置任何 API 密钥或绕过 Rust provider�
 镜头 prompt 显式保留景别、镜头运动、动作因果、情绪递进、跨镜连续性和负面约束；
 这些字段只影响 provider-neutral 请求文本，不赋予 Agent 文件、网络、凭据或媒体执行权限。
 
+补段计划也会被规范化为稳定的 `segment_id`、补段目的、0--30 秒时长、故事 span
+和验收条件；它仍然是执行输入，不是已生成的视频。实际裁剪、拼接和补段由主项目的
+Rust trusted media capability 执行。
+
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
 ```
