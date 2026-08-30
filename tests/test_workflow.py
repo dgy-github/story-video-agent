@@ -35,7 +35,8 @@ class VideoWorkflowTests(unittest.TestCase):
         workflow = VideoPromptWorkflow("video-project-1")
         result = workflow.build_pipeline("artifact://sha256/" + "a" * 64,
                                          ["scene:1"], {"motion": "跟拍"},
-                                         quality={"score": 0.9})
+                                         quality={"story_alignment": .9, "identity_consistency": .9,
+                                                  "motion_quality": .9, "continuity": .9, "artifact_free": .9})
         self.assertEqual([stage["stage"] for stage in result["stages"]],
                          ["coarse_generation", "crop", "supplement", "quality_assessment"])
         self.assertEqual(result["fine_request"]["stage"], "fine_generation")
@@ -56,3 +57,9 @@ class VideoWorkflowTests(unittest.TestCase):
         result = VideoPromptWorkflow("video-project-1").build_pipeline(
             "artifact://sha256/" + "a" * 64, ["scene:1"], {}, quality={"score": 0.5})
         self.assertIsNone(result["fine_request"])
+
+    def test_pipeline_fails_closed_without_quality_metrics(self):
+        result = VideoPromptWorkflow("video-project-1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {})
+        self.assertIsNone(result["fine_request"])
+        self.assertTrue(result["stages"][-1]["failures"])

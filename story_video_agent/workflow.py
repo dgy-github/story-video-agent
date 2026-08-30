@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any
 from uuid import uuid4
 
+from .quality import assess_video_quality
+
 
 class VideoPromptWorkflow:
     """Plan coarse-to-fine video work without files, providers, or secrets."""
@@ -48,10 +50,8 @@ class VideoPromptWorkflow:
                 "start_seconds": crop_start_seconds, "end_seconds": crop_end}
         supplement = {"stage": "supplement", "source_request_id": coarse_request["request_id"],
                       "segments": list(missing_segments or [])}
-        metrics = dict(quality or {})
-        assessment = {"stage": "quality_assessment", "passed": bool(
-            metrics.get("passed", metrics.get("score", 1) >= 0.8)), "metrics": metrics,
-            "source_request_id": coarse_request["request_id"]}
+        assessment = {"stage": "quality_assessment", **assess_video_quality(quality),
+                      "source_request_id": coarse_request["request_id"]}
         fine = None
         if assessment["passed"]:
             fine_request = self._append(image_artifact_ref, story_spans,
