@@ -19,8 +19,7 @@ class VideoPromptWorkflow:
 
     def build_request(self, image_artifact_ref: str, story_spans: list[str],
                       shot: dict[str, Any]) -> dict[str, Any]:
-        return self._append("coarse_generation", image_artifact_ref, story_spans,
-                            self._compose(shot), shot)
+        return self._append(image_artifact_ref, story_spans, self._compose(shot))
 
     def build_pipeline(self, image_artifact_ref: str, story_spans: list[str],
                        shot: dict[str, Any], *, coarse_duration_seconds: int = 5,
@@ -34,34 +33,33 @@ class VideoPromptWorkflow:
         crop_end = crop_end_seconds or coarse_duration_seconds
         if crop_end <= crop_start_seconds or crop_end > coarse_duration_seconds:
             raise ValueError("crop range must be inside coarse duration")
-        coarse = self._append("coarse_generation", image_artifact_ref, story_spans,
-                              self._compose({**shot, "duration_seconds": coarse_duration_seconds}), shot)
-        crop = {"stage": "crop", "source_request_id": coarse["request_id"],
+        coarse_request = self._append(image_artifact_ref, story_spans,
+                                      self._compose({**shot, "duration_seconds": coarse_duration_seconds}))
+        coarse = {"stage": "coarse_generation", "request": coarse_request}
+        crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
                 "start_seconds": crop_start_seconds, "end_seconds": crop_end}
-        supplement = {"stage": "supplement", "source_request_id": coarse["request_id"],
+        supplement = {"stage": "supplement", "source_request_id": coarse_request["request_id"],
                       "segments": list(missing_segments or [])}
         metrics = dict(quality or {})
         assessment = {"stage": "quality_assessment", "passed": bool(
             metrics.get("passed", metrics.get("score", 1) >= 0.8)), "metrics": metrics,
-            "source_request_id": coarse["request_id"]}
+            "source_request_id": coarse_request["request_id"]}
         fine = None
         if assessment["passed"]:
-            fine = self._append("fine_generation", image_artifact_ref, story_spans,
-                                self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}),
-                                shot, source_request_id=coarse["request_id"])
+            fine_request = self._append(image_artifact_ref, story_spans,
+                                        self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}))
+            fine = {"stage": "fine_generation", "source_request_id": coarse_request["request_id"],
+                    "request": fine_request}
         return {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
                 "stages": [coarse, crop, supplement, assessment], "fine_request": fine}
 
-    def _append(self, stage: str, image_artifact_ref: str, story_spans: list[str],
-                prompt: str, shot: dict[str, Any], source_request_id: str | None = None):
+    def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str):
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         request = {"schema": "video-generation-request/v1", "project_id": self.project_id,
                    "image_artifact_ref": image_artifact_ref, "story_spans": list(story_spans),
-                   "prompt": prompt, "stage": stage, "shot": dict(shot),
+                   "prompt": prompt,
                    "request_id": f"vid_{uuid4().hex}"}
-        if source_request_id:
-            request["source_request_id"] = source_request_id
         self._requests.append(request)
         return dict(request)
 

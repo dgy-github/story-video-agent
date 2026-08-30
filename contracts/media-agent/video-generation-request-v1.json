@@ -11,9 +11,6 @@
     "project_id": {"type": "string", "minLength": 1},
     "image_artifact_ref": {"type": "string", "pattern": "^artifact://sha256/[0-9a-f]{64}$"},
     "story_spans": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-    "prompt": {"type": "string", "minLength": 1},
-    "stage": {"enum": ["coarse_generation", "fine_generation"]},
-    "shot": {"type": "object"},
-    "source_request_id": {"type": "string", "pattern": "^vid_[0-9a-f]{32}$"}
+    "prompt": {"type": "string", "minLength": 1}
   }
 }
