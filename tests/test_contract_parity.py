@@ -91,5 +91,55 @@ class ContractParityTests(unittest.TestCase):
                 name,
             )
 
+
+class RustWireContractTests(unittest.TestCase):
+    """Keep the execution projection pinned to the Rust parser revision."""
+
+    CONTRACTS_DIR = Path(__file__).parents[1] / "contracts/media-agent"
+    LOCK_PATH = CONTRACTS_DIR / "rust-wire-contract-lock-v1.json"
+    UPSTREAM_ENV = "MICROCODEX_MAIN_CONTRACTS"
+
+    @staticmethod
+    def _read_json(path: Path):
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=lambda value: (_ for _ in ()).throw(
+            ValueError(f"non-standard JSON constant: {value}")
+        ))
+
+    @classmethod
+    def _canonical_digest(cls, path: Path) -> str:
+        value = cls._read_json(path)
+        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def test_locked_rust_wire_contract_matches_upstream_when_configured(self):
+        lock = self._read_json(self.LOCK_PATH)
+        shared_lock = self._read_json(self.CONTRACTS_DIR / "shared-contracts-lock-v1.json")
+        self.assertEqual(set(lock), {"$schema", "$id", "schema", "source", "contracts"})
+        self.assertEqual(lock["schema"], "media-agent-rust-wire-contract-lock/v1")
+        self.assertEqual(lock["source"]["repository"], "dgy-github/microcodex-short-drama-studio")
+        self.assertRegex(lock["source"]["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(lock["source"]["contracts_path"], "contracts/media-agent")
+        self.assertEqual(lock["source"], shared_lock["source"])
+        self.assertEqual(len(lock["contracts"]), 1)
+        entry = lock["contracts"][0]
+        self.assertEqual(set(entry), {"name", "canonical_sha256"})
+        self.assertEqual(entry["name"], "video-generation-request-v1.json")
+        self.assertRegex(entry["canonical_sha256"], r"^[0-9a-f]{64}$")
+        local_path = self.CONTRACTS_DIR / entry["name"]
+        self.assertTrue(local_path.is_file(), f"missing vendored Rust wire contract: {local_path}")
+        self.assertEqual(self._canonical_digest(local_path), entry["canonical_sha256"])
+
+        configured = os.environ.get(self.UPSTREAM_ENV)
+        if not configured:
+            in_ci = os.environ.get("CI", "").lower() == "true" or os.environ.get("GITHUB_ACTIONS") == "true"
+            if in_ci:
+                self.fail(f"{self.UPSTREAM_ENV} must be set in CI; refusing to hide Rust wire drift")
+            self.skipTest(f"{self.UPSTREAM_ENV} is required for Rust wire parity")
+        upstream_path = Path(configured) / entry["name"]
+        self.assertTrue(upstream_path.is_file(), f"missing upstream Rust wire contract: {upstream_path}")
+        self.assertEqual(self._canonical_digest(upstream_path), entry["canonical_sha256"])
+        self.assertEqual(self._canonical_digest(local_path), self._canonical_digest(upstream_path))
+
 if __name__ == "__main__":
     unittest.main()

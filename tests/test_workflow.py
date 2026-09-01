@@ -140,8 +140,11 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertIsNone(result["fine_request"])
         self.assertEqual(result["stages"][-1]["retry_stage"], "action_translation")
         self.assertEqual(result["retry_history"], ["action_translation"])
+        self.assertEqual(result["schema"], "video-generation-pipeline/v2")
+        self.assertEqual([entry["stage"] for entry in result["control_plans"]], ["coarse_generation"])
+        self.contract_validator("video-generation-pipeline-v2.json").validate(result)
 
-    def test_control_bundles_flow_into_provider_neutral_requests(self):
+    def test_control_bundles_use_hash_bound_companion_plans(self):
         scene = build_scene_control_bundle(
             camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
             interaction_events=[], occlusion_track=[], previous_shot={}, current_shot={},
@@ -155,11 +158,19 @@ class VideoWorkflowTests(unittest.TestCase):
             action_metrics=action_metrics, scene_control_bundle=scene, action_control_bundle=action,
         )
         coarse = result["stages"][0]["request"]
-        self.assertEqual(coarse["scene_control_bundle"]["schema"], "scene-control-bundle/v1")
-        self.assertEqual(coarse["action_control_bundle"]["schema"], "action-control-bundle/v1")
+        self.assertEqual(result["schema"], "video-generation-pipeline/v2")
+        self.assertNotIn("scene_control_bundle", coarse)
+        self.assertNotIn("action_control_bundle", coarse)
         self.assertIn("action-control-bundle/v1", coarse["prompt"])
         self.assertIsNotNone(result["fine_request"])
+        plans = {entry["stage"]: entry["plan"] for entry in result["control_plans"]}
+        self.assertEqual(set(plans), {"coarse_generation", "fine_generation"})
+        self.assertEqual(plans["coarse_generation"]["request_id"], coarse["request_id"])
+        self.assertEqual(plans["fine_generation"]["request_id"], result["fine_request"]["request"]["request_id"])
+        self.assertEqual(plans["coarse_generation"]["controls"]["scene_control_bundle"]["schema"], "scene-control-bundle/v1")
+        self.assertEqual(plans["coarse_generation"]["controls"]["action_control_bundle"]["schema"], "action-control-bundle/v1")
         self.contract_validator("video-generation-request-v1.json").validate(coarse)
+        self.contract_validator("video-generation-pipeline-v2.json").validate(result)
 
     def test_scene_constraint_or_missing_action_metrics_blocks_fine_generation(self):
         scene = build_scene_control_bundle(
@@ -208,7 +219,9 @@ class VideoWorkflowTests(unittest.TestCase):
             },
             previous_shot={"facing_direction": "right", "evidence_refs": [{"artifact_ref": "artifact://sha256/" + "a" * 64, "start_seconds": 0, "end_seconds": 1}]},
         )
-        scene = result["stages"][0]["request"]["scene_control_bundle"]
+        self.assertEqual(result["schema"], "video-generation-pipeline/v2")
+        plans = {entry["stage"]: entry["plan"] for entry in result["control_plans"]}
+        scene = plans["coarse_generation"]["controls"]["scene_control_bundle"]
         self.assertEqual(scene["schema"], "scene-control-bundle/v2")
         self.assertIn("scene-control-bundle/v2", result["stages"][0]["request"]["prompt"])
         self.assertEqual(scene["observation_provenance"]["asr"]["source"], "whisper")
@@ -216,3 +229,29 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(result["fine_request"])
         self.contract_validator("video-generation-request-v1.json").validate(
             result["stages"][0]["request"])
+        self.contract_validator("video-generation-pipeline-v2.json").validate(result)
+
+    def test_direct_controlled_request_returns_a_companion_plan(self):
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
+            interaction_events=[], occlusion_track=[], previous_shot={}, current_shot={},
+            dialogue_events=[], face_events=[],
+        )
+        workflow = VideoPromptWorkflow("p1")
+        with self.assertRaises(ValueError):
+            workflow.build_request("artifact://sha256/" + "a" * 64, ["scene:1"], {},
+                                   scene_control_bundle=scene)
+        controlled = workflow.build_request_with_controls(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {}, scene_control_bundle=scene,
+        )
+        self.assertEqual(set(controlled), {"request", "control_plan"})
+        self.assertNotIn("scene_control_bundle", controlled["request"])
+        self.assertEqual(controlled["control_plan"]["request_id"], controlled["request"]["request_id"])
+        self.contract_validator("video-generation-request-v1.json").validate(controlled["request"])
+        self.contract_validator("video-generation-control-plan-v1.json").validate(controlled["control_plan"])
+
+    def test_explicit_v2_requires_an_actual_control_bundle(self):
+        with self.assertRaises(ValueError):
+            VideoPromptWorkflow("p1").build_pipeline_v2(
+                "artifact://sha256/" + "a" * 64, ["scene:1"], {},
+            )

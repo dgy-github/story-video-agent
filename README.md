@@ -79,9 +79,11 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 合成 MP4，并执行裁剪、补段和 concat；测试只验证容器与 artifact 完整性，不把合成色块视频当作
 AI 生成结果。
 
-`rust_bridge.append_generation_request()` 会生成主项目 Rust `media-project-capability-v1`
-所需的 capability envelope；`normalize_gateway_task_status()` 对齐主项目异步 gateway status
-契约并对未知状态/缺失结果 fail-closed。
+`rust_bridge.append_generation_request()` 只接受锁定 Rust `video-generation-request/v1` 的严格
+字段，并生成主项目 `media-project-capability-v1` envelope；`normalize_gateway_task_status()`
+对齐异步 gateway status 契约并对未知状态/缺失结果 fail-closed。受控请求不能把 bundle 塞进
+Rust v1：`prepare_rust_execution()` 会校验 hash 绑定的 companion plan，未声明
+`video-generation-control-plan/v1` capability 时返回 `blocked`。
 
 `DashScopeWanAdapter` 已按 BugleCat 的 `ncx-provider` 实现对齐：默认模型为
 `wan2.1-t2v-turbo`，调用 `/services/aigc/video-generation/video-synthesis`，使用异步
@@ -105,7 +107,7 @@ python -m unittest discover -s tests -p "test_*.py"
 
 真实检测器可通过 `observations_to_scene_bundle()` 接入同一数据边界：MediaPipe/OpenPose 的带时间戳姿态会被解释为人物根轨迹（可选逐帧相机轨迹），YOLO 物体事件、ByteTrack 遮挡身份、InsightFace 面部事件和 Whisper ASR 会一并生成场景 bundle，并保留 `source`、`confidence` 和样本数。模型安装和权重管理属于外部运行环境；缺少时间戳、根关节或非法来源会 fail-closed。
 
-`VideoPromptWorkflow.build_pipeline(..., observations=..., scene_requirements=..., previous_shot=...)` 会把原始观测解释为带 applicability 与证据状态的 `scene-control-bundle/v2`，并放入粗/精请求；兼容消费者仍可显式传入 `scene-control-bundle/v1`。传入内置经典动作单元时会自动生成确定性动作控制 bundle；场景或动作门禁失败时不会创建精生成请求。
+`VideoPromptWorkflow.build_pipeline(..., observations=..., scene_requirements=..., previous_shot=...)` 会把原始观测解释为带 applicability 与证据状态的 `scene-control-bundle/v2`。只要存在场景/动作控制，流水线就使用 `video-generation-pipeline/v2`：粗/精 request 保持严格 Rust v1，控制内容只进入按 request hash 绑定的顶层 `control_plans`；不能把 plan 当作真实 Rust capability 已部署的证明。传入内置经典动作单元时会自动生成确定性动作控制 bundle；场景或动作门禁失败时不会创建精生成请求。
 
 默认 Python 工作流仅生成 provider-neutral intent，不执行网络请求、鉴权、取消、计费或
 artifact 写入。`DashScopeWanAdapter` 和 `ComfyUIAdapter` 是需要显式实例化的协议连接器，

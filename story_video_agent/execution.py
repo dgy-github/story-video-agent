@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .control_plan import validate_pipeline_control_plans
+from .rust_bridge import prepare_rust_execution
+
 
 class ArtifactStore:
     """Content-addressed immutable storage used by the capability simulator."""
@@ -285,9 +288,93 @@ class TrustedCapabilitySimulator:
         temporary.replace(self.state_path)
 
 
-def run_simulated_pipeline(pipeline: dict[str, Any], capability: TrustedCapabilitySimulator) -> dict[str, Any]:
-    """Run coarse and optional fine requests, including deterministic media operations."""
-    coarse = pipeline["stages"][0]["request"]
+def _prepare_pipeline_requests(
+    pipeline: dict[str, Any], runtime_capabilities: Any,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate wire shape and bind every v2 plan before submitting anything."""
+
+    if isinstance(runtime_capabilities, (str, bytes)):
+        raise ValueError("runtime_capabilities must be an iterable of strings")
+    try:
+        # A generator must be materialized once: both coarse and fine
+        # preparation consume the capability set.
+        runtime_capabilities = tuple(runtime_capabilities)
+    except TypeError as exc:
+        raise ValueError("runtime_capabilities must be an iterable of strings") from exc
+    if not isinstance(pipeline, dict):
+        raise ValueError("pipeline must be an object")
+    schema = pipeline.get("schema")
+    if schema not in {"video-generation-pipeline/v1", "video-generation-pipeline/v2"}:
+        raise ValueError("supported video-generation-pipeline schema required")
+    stages = pipeline.get("stages")
+    if not isinstance(stages, list) or len(stages) < 1 or not isinstance(stages[0], dict):
+        raise ValueError("pipeline coarse generation stage is invalid")
+    coarse = stages[0].get("request")
+    if not isinstance(coarse, dict):
+        raise ValueError("pipeline coarse generation request is invalid")
+    if schema == "video-generation-pipeline/v1":
+        if any(name in coarse for name in ("scene_control_bundle", "action_control_bundle")):
+            raise ValueError("embedded controls require video-generation-pipeline/v2")
+        legacy_fine = pipeline.get("fine_request")
+        if isinstance(legacy_fine, dict) and isinstance(legacy_fine.get("request"), dict):
+            if any(name in legacy_fine["request"] for name in ("scene_control_bundle", "action_control_bundle")):
+                raise ValueError("embedded controls require video-generation-pipeline/v2")
+    plans = validate_pipeline_control_plans(pipeline) if schema == "video-generation-pipeline/v2" else {}
+
+    prepared_coarse = prepare_rust_execution(
+        coarse, runtime_capabilities,
+        control_plan=plans.get("coarse_generation"),
+    )
+    fine = pipeline.get("fine_request")
+    prepared_fine = None
+    if fine is not None:
+        if not isinstance(fine, dict) or not isinstance(fine.get("request"), dict):
+            raise ValueError("pipeline fine generation request is invalid")
+        prepared_fine = prepare_rust_execution(
+            fine["request"], runtime_capabilities,
+            control_plan=plans.get("fine_generation"),
+        )
+    if prepared_coarse["state"] == "blocked":
+        return coarse, prepared_coarse, prepared_fine
+    if prepared_fine is not None and prepared_fine["state"] == "blocked":
+        return coarse, prepared_coarse, prepared_fine
+    return prepared_coarse["request"], prepared_coarse, prepared_fine
+
+
+def run_simulated_pipeline(
+    pipeline: dict[str, Any], capability: TrustedCapabilitySimulator, *,
+    runtime_capabilities: Any = (),
+) -> dict[str, Any]:
+    """Run coarse/fine work after Rust-wire and control-plan preparation.
+
+    The default capability set intentionally has no control-plan support.  A
+    test may pass ``("video-generation-control-plan/v1",)`` to model a
+    negotiated runtime; that token is simulation input, not deployment proof.
+    """
+
+    coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
+        pipeline, runtime_capabilities,
+    )
+    if coarse_preparation["state"] == "blocked":
+        return {
+            "state": "blocked",
+            "reason": coarse_preparation["reason"],
+            "preparation": coarse_preparation,
+            "submitted": False,
+        }
+    if fine_preparation is not None and fine_preparation["state"] == "blocked":
+        return {
+            "state": "blocked",
+            "reason": fine_preparation["reason"],
+            "preparation": fine_preparation,
+            "submitted": False,
+        }
+
+    simulated_controls = (
+        coarse_preparation["control_plan"] is not None
+        or (fine_preparation is not None and fine_preparation["control_plan"] is not None)
+    )
+
     capability.submit(coarse)
     task = capability.poll(coarse["request_id"])
     while task["state"] not in capability.TERMINAL:
@@ -301,10 +388,17 @@ def run_simulated_pipeline(pipeline: dict[str, Any], capability: TrustedCapabili
     edited_ref = capability.store.put(SimulatedMediaProcessor.concatenate([edited]))
     fine = pipeline["fine_request"]
     if fine is None:
-        return {"state": "quality_rejected", "coarse": task, "edited_artifact_ref": edited_ref}
-    capability.submit(fine["request"])
-    fine_task = capability.poll(fine["request"]["request_id"])
+        result = {"state": "quality_rejected", "coarse": task, "edited_artifact_ref": edited_ref}
+        if simulated_controls:
+            result["control_enforcement"] = "simulated_contract_only"
+        return result
+    fine_request = fine_preparation["request"] if fine_preparation is not None else fine["request"]
+    capability.submit(fine_request)
+    fine_task = capability.poll(fine_request["request_id"])
     while fine_task["state"] not in capability.TERMINAL:
-        fine_task = capability.poll(fine["request"]["request_id"])
-    return {"state": fine_task["state"], "coarse": task, "edited_artifact_ref": edited_ref,
-            "fine": fine_task}
+        fine_task = capability.poll(fine_request["request_id"])
+    result = {"state": fine_task["state"], "coarse": task, "edited_artifact_ref": edited_ref,
+              "fine": fine_task}
+    if simulated_controls:
+        result["control_enforcement"] = "simulated_contract_only"
+    return result

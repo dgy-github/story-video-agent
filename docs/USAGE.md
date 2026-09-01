@@ -29,7 +29,8 @@ python -c "import json,pathlib,jsonschema; [jsonschema.Draft202012Validator.chec
 git diff --check
 ```
 
-测试不需要真实 API key，不会产生云端费用。当前本地测试为 84 passed；未配置兄弟 Rust checkout 时另有 1 个跨仓 parity 用例跳过，配置 `MICROCODEX_MAIN_CONTRACTS` 后为 84 passed。若测试数量变化，应以命令输出和对应 handoff 为准。
+测试不需要真实 API key，不会产生云端费用。跨仓 Rust parity 在未配置
+`MICROCODEX_MAIN_CONTRACTS` 时会跳过；配置后才会比较锁定 revision。测试数量和结果以命令输出为准。
 
 ## 3. 最小视频编排
 
@@ -129,7 +130,10 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 - 原始观测入口生成 `scene-control-bundle/v2`。每个组的 `evidence.status` 是 `satisfied`、`violated`、`not_applicable` 或 `insufficient_evidence`：只有调用方显式写 `not_applicable` 才不阻断；`required` 但缺少样本、来源或内容寻址的 `artifact_ref + 时间范围` 会阻止精生成并返回最早可修复阶段。连续性要求前后镜头各提供一个 evidence reference。
 - 非法来源、缺根关节、倒序时间、非有限坐标、不完整 payload 或不完整 applicability manifest 会拒绝构建，不会降级成“看起来可用”的请求。
 
-生成结果中的 `scene_control_bundle` 会同时放在粗、精请求中，并携带各观测来源、置信度和样本数。
+受控流水线使用 `video-generation-pipeline/v2`：粗/精 request 只保留 Rust v1 严格字段，
+各观测来源、置信度、样本数和 bundle 放在对应的 `control_plans[].plan` 中，并由
+`request_sha256` / `controls_sha256` 绑定。不要把 bundle 复制回 request；没有显式
+`video-generation-control-plan/v1` runtime capability 时，模拟执行也会在提交前返回 `blocked`。
 
 ## 5. 五秒动作单元
 
@@ -158,7 +162,13 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 )
 ```
 
-如果只传入内置 `action_unit`，工作流会自动生成确定性 `action_control_bundle`；动作指标缺失或低于阈值、镜像方向、缺阶段、接触断裂等硬失败都会阻止精生成，并记录 `action_translation` 返工阶段。
+受控流水线也可以显式调用 `build_pipeline_v2(...)`；`build_pipeline(...)` 在这些输入生成实际
+scene/action bundle 时会自动选择 v2。`build_request()` 只构造严格 Rust v1 request；需要单个受控请求时使用
+`build_request_with_controls()`，其返回 `{request, control_plan}`。
+
+如果只传入内置 `action_unit`，工作流会自动生成确定性 `action_control_bundle` 并放入 v2
+companion plan；动作指标缺失或低于阈值、镜像方向、缺阶段、接触断裂等硬失败都会阻止精生成，
+并记录 `action_translation` 返工阶段。
 
 ## 6. Provider 与密钥边界
 
@@ -211,6 +221,9 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 
 - `video-generation-request-v1.json`：单次生成 intent。
 - `video-generation-pipeline-v1.json`：粗→裁剪→补段→质检→精的计划。
+- `video-generation-pipeline-v2.json`：严格 Rust request 与 hash 绑定 control plans 的受控计划。
+- `video-generation-control-plan-v1.json` / `rust-execution-preparation-v1.json`：控制计划及 capability gate。
+- `rust-wire-contract-lock-v1.json`：锁定上游 Rust `video-generation-request/v1` 的 revision 与 digest。
 - `action-unit-v1.json` / `action-control-bundle-v1.json`：五秒动作与轨迹。
 - `scene-control-bundle-v1.json`：兼容的相机/人物、所有权、双人因果、遮挡身份、连续性、面部和对白 bundle。
 - `scene-control-bundle-v2.json`：带显式 applicability manifest 和证据状态的场景 bundle；原始观测入口使用此版本。
@@ -228,6 +241,10 @@ SHA-256：本地单测始终校验 vendored 文件是否与锁定内容一致，
 `MICROCODEX_MAIN_CONTRACTS=<主项目>/contracts/media-agent` 运行同一跨仓检查；
 不要把本机绝对路径写回测试。更新共享契约时，先在 Rust 主项目完成兼容性审查和提交，再在
 同一变更中更新本仓锁定 revision、digest 与 vendored schema。
+
+`rust-wire-contract-lock-v1.json` 单独锁定 Rust `video-generation-request/v1`；它当前明确不含
+scene/action 字段。更新 Rust wire schema 前，必须先在主项目完成兼容性审查，再同步 revision、
+digest 与本仓的严格 schema。
 
 ## 9. 交付前检查
 

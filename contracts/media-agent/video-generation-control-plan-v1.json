@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-generation-control-plan-v1.json",
+  "title": "Required control companion for a Rust video request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "request_id", "request_sha256", "controls_sha256", "enforcement_required", "controls"],
+  "properties": {
+    "schema": {"const": "video-generation-control-plan/v1"},
+    "request_id": {"type": "string", "pattern": "^vid_[0-9a-f]{32}$"},
+    "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "controls_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "enforcement_required": {"const": true},
+    "controls": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "scene_control_bundle": {"anyOf": [
+          {"$ref": "scene-control-bundle-v1.json"},
+          {"$ref": "scene-control-bundle-v2.json"}
+        ]},
+        "action_control_bundle": {"$ref": "action-control-bundle-v1.json"}
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/contracts/media-agent/rust-wire-contract-lock-v1.json",
+  "schema": "media-agent-rust-wire-contract-lock/v1",
+  "source": {
+    "repository": "dgy-github/microcodex-short-drama-studio",
+    "revision": "9dd650d27f6aa1408de3c4b7ad11f4a0c99c7674",
+    "contracts_path": "contracts/media-agent"
+  },
+  "contracts": [
+    {
+      "name": "video-generation-request-v1.json",
+      "canonical_sha256": "bfe7c326990d92764193785abbac125e1ddf0fd78cfd79af40db6ae5dfecf07b"
+    }
+  ]
+}

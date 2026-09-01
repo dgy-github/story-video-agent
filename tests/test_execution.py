@@ -9,7 +9,7 @@ from story_video_agent.execution import (
     ArtifactStore, FakeProvider, SimulatedMediaProcessor,
     TrustedCapabilitySimulator, run_simulated_pipeline,
 )
-from story_video_agent.rust_bridge import normalize_gateway_task_status
+from story_video_agent.rust_bridge import CONTROL_PLAN_CAPABILITY, normalize_gateway_task_status
 from story_video_agent.workflow import VideoPromptWorkflow
 
 
@@ -217,6 +217,69 @@ class ExecutionTests(unittest.TestCase):
         result = run_simulated_pipeline(rejected, self.capability(price_fen=50))
         self.assertEqual(result["state"], "quality_rejected")
         self.assertNotIn("fine", result)
+
+    def test_controlled_pipeline_blocks_before_submit_without_runtime_capability(self):
+        from story_video_agent.scene_constraints import build_scene_control_bundle
+
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
+            interaction_events=[], occlusion_track=[], previous_shot={}, current_shot={},
+            dialogue_events=[], face_events=[],
+        )
+        metrics = {name: .9 for name in (
+            "story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free",
+        )}
+        pipeline = VideoPromptWorkflow("p3").build_pipeline_v2(
+            "artifact://sha256/" + "c" * 64, ["scene:3"], {},
+            scene_control_bundle=scene, quality=metrics,
+        )
+        provider = FakeProvider()
+        result = run_simulated_pipeline(pipeline, self.capability(provider))
+        self.assertEqual(result["state"], "blocked")
+        self.assertFalse(result["submitted"])
+        self.assertEqual(provider.polls, {})
+        self.assertEqual(self.capability().state["tasks"], {})
+
+        legacy = VideoPromptWorkflow("p3_legacy").build_pipeline(
+            "artifact://sha256/" + "e" * 64, ["scene:3"], {}, quality=metrics,
+        )
+        legacy["stages"][0]["request"]["scene_control_bundle"] = scene
+        with self.assertRaises(ValueError):
+            run_simulated_pipeline(
+                legacy, self.capability(), runtime_capabilities=(CONTROL_PLAN_CAPABILITY,),
+            )
+
+    def test_controlled_pipeline_runs_only_with_explicit_simulated_capability(self):
+        from story_video_agent.scene_constraints import build_scene_control_bundle
+
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
+            interaction_events=[], occlusion_track=[], previous_shot={}, current_shot={},
+            dialogue_events=[], face_events=[],
+        )
+        metrics = {name: .9 for name in (
+            "story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free",
+        )}
+        pipeline = VideoPromptWorkflow("p4").build_pipeline_v2(
+            "artifact://sha256/" + "d" * 64, ["scene:4"], {},
+            scene_control_bundle=scene, quality=metrics,
+        )
+        result = run_simulated_pipeline(
+            pipeline, self.capability(price_fen=50),
+            runtime_capabilities=(CONTROL_PLAN_CAPABILITY,),
+        )
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(result["control_enforcement"], "simulated_contract_only")
+
+        generator_pipeline = VideoPromptWorkflow("p4_generator").build_pipeline_v2(
+            "artifact://sha256/" + "f" * 64, ["scene:4"], {},
+            scene_control_bundle=scene, quality=metrics,
+        )
+        generator_result = run_simulated_pipeline(
+            generator_pipeline, self.capability(price_fen=50),
+            runtime_capabilities=(item for item in (CONTROL_PLAN_CAPABILITY,)),
+        )
+        self.assertEqual(generator_result["state"], "succeeded")
 
 
 if __name__ == "__main__": unittest.main()

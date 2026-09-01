@@ -7,7 +7,12 @@ from .execution import ArtifactStore, FakeProvider, TrustedCapabilitySimulator, 
 from .http_adapter import ComfyUIAdapter
 from .comfy_workflow import build_video_workflow
 from .media_ffmpeg import FFmpegMediaProcessor
-from .rust_bridge import append_generation_request, normalize_gateway_task_status
+from .rust_bridge import (append_generation_request, normalize_gateway_task_status,
+                          prepare_rust_execution, CONTROL_PLAN_CAPABILITY)
+from .control_plan import (RUST_VIDEO_REQUEST_FIELDS, canonical_json_sha256,
+                           normalize_rust_video_request, build_control_plan,
+                           validate_control_plan, required_control_schemas,
+                           validate_pipeline_control_plans)
 from .dashscope import DashScopeWanAdapter
 from .action_units import classic_action_unit, validate_action_unit, assess_action_fidelity, CLASSIC_ACTION_UNITS
 from .skeleton import reference_keyframes, sample_trajectory, compare_trajectories
@@ -25,7 +30,12 @@ __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status"
 __all__.append("ComfyUIAdapter")
 __all__.append("build_video_workflow")
 __all__.append("FFmpegMediaProcessor")
-__all__.extend(["append_generation_request", "normalize_gateway_task_status"])
+__all__.extend(["append_generation_request", "normalize_gateway_task_status",
+                "prepare_rust_execution", "CONTROL_PLAN_CAPABILITY"])
+__all__.extend(["RUST_VIDEO_REQUEST_FIELDS", "canonical_json_sha256",
+                "normalize_rust_video_request", "build_control_plan",
+                "validate_control_plan", "required_control_schemas",
+                "validate_pipeline_control_plans"])
 __all__.append("DashScopeWanAdapter")
 __all__.extend(["classic_action_unit", "validate_action_unit", "assess_action_fidelity", "CLASSIC_ACTION_UNITS"])
 __all__.extend(["reference_keyframes", "sample_trajectory", "compare_trajectories"])

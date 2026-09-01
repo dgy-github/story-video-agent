@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/rust-execution-preparation-v1.json",
+  "title": "Rust media execution preparation result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "state", "request", "control_plan", "reason", "required_controls", "missing_capabilities"],
+  "properties": {
+    "schema": {"const": "rust-execution-preparation/v1"},
+    "state": {"enum": ["ready", "blocked"]},
+    "request": {"anyOf": [
+      {"type": "null"},
+      {"$ref": "video-generation-request-v1.json"}
+    ]},
+    "control_plan": {"anyOf": [
+      {"type": "null"},
+      {"$ref": "video-generation-control-plan-v1.json"}
+    ]},
+    "reason": {"type": ["string", "null"]},
+    "required_controls": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "missing_capabilities": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"state": {"const": "ready"}}},
+      "then": {
+        "properties": {
+          "request": {"type": "object"},
+          "reason": {"type": "null"},
+          "missing_capabilities": {"maxItems": 0}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"state": {"const": "blocked"}}},
+      "then": {
+        "properties": {
+          "request": {"type": "null"},
+          "control_plan": {"type": "object"},
+          "reason": {"const": "runtime_does_not_support_required_controls"},
+          "required_controls": {"minItems": 1},
+          "missing_capabilities": {"minItems": 1}
+        }
+      }
+    },
+    {
+      "if": {"required": ["state", "control_plan"], "properties": {"state": {"const": "ready"}, "control_plan": {"type": "null"}}},
+      "then": {"properties": {"required_controls": {"maxItems": 0}}}
+    },
+    {
+      "if": {"required": ["state", "control_plan"], "properties": {"state": {"const": "ready"}, "control_plan": {"type": "object"}}},
+      "then": {"properties": {"required_controls": {"minItems": 1}}}
+    }
+  ]
+}

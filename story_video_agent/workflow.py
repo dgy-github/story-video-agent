@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 import math
 from uuid import uuid4
@@ -10,6 +11,7 @@ from .action_generator import generate_action_bundle, validate_action_control_bu
 from .scene_constraints import assess_scene_control, validate_scene_control_bundle
 from .observations import observations_to_scene_bundle
 from .admission import validate_generation_admission
+from .control_plan import build_control_plan, normalize_rust_video_request
 
 
 class VideoPromptWorkflow:
@@ -28,10 +30,32 @@ class VideoPromptWorkflow:
     def build_request(self, image_artifact_ref: str, story_spans: list[str],
                       shot: dict[str, Any], *, scene_control_bundle: dict[str, Any] | None = None,
                       action_control_bundle: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Build one closed Rust ``video-generation-request/v1`` object.
+
+        A v1 Rust request cannot carry structured action or scene controls.
+        Call :meth:`build_request_with_controls` or
+        :meth:`build_pipeline_v2` when controls are required so they become
+        hash-bound companion plans instead of silently disappearing or
+        producing an object Rust rejects.
+        """
+        if not isinstance(shot, dict):
+            raise ValueError("shot must be an object")
+        if scene_control_bundle is not None or action_control_bundle is not None:
+            raise ValueError("structured controls require build_request_with_controls")
+        return self._append(image_artifact_ref, story_spans, self._compose(shot))
+
+    def build_request_with_controls(self, image_artifact_ref: str, story_spans: list[str],
+                                    shot: dict[str, Any], *,
+                                    scene_control_bundle: dict[str, Any] | None = None,
+                                    action_control_bundle: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Build a strict request and its required hash-bound control plan."""
         if not isinstance(shot, dict):
             raise ValueError("shot must be an object")
         controls = self._validate_controls(scene_control_bundle, action_control_bundle)
-        return self._append(image_artifact_ref, story_spans, self._compose(shot, controls), **controls)
+        if not controls:
+            raise ValueError("at least one structured control bundle is required")
+        request = self._append(image_artifact_ref, story_spans, self._compose(shot, controls))
+        return {"request": request, "control_plan": build_control_plan(request, controls)}
 
     def build_pipeline(self, image_artifact_ref: str, story_spans: list[str],
                        shot: dict[str, Any], *, coarse_duration_seconds: int = 5,
@@ -51,6 +75,109 @@ class VideoPromptWorkflow:
                        coarse_model: str = "wan",
                        fine_provider: str = "kling",
                        fine_model: str = "kling-video") -> dict[str, Any]:
+        """Build a pipeline, selecting v2 whenever structured controls are used.
+
+        No-control calls retain the v1 shape.  Controlled calls are routed to
+        the companion-plan v2 shape so existing callers do not accidentally
+        send bundles inside the closed Rust v1 request.
+        """
+        use_v2 = any(value is not None for value in (
+            action_unit, scene_control_bundle, action_control_bundle, observations,
+        ))
+        return self._build_pipeline(
+            image_artifact_ref, story_spans, shot,
+            coarse_duration_seconds=coarse_duration_seconds,
+            crop_start_seconds=crop_start_seconds,
+            crop_end_seconds=crop_end_seconds,
+            missing_segments=missing_segments,
+            quality=quality,
+            generation_admission=generation_admission,
+            action_unit=action_unit,
+            action_metrics=action_metrics,
+            action_violations=action_violations,
+            scene_control_bundle=scene_control_bundle,
+            action_control_bundle=action_control_bundle,
+            observations=observations,
+            scene_requirements=scene_requirements,
+            previous_shot=previous_shot,
+            coarse_provider=coarse_provider,
+            coarse_model=coarse_model,
+            fine_provider=fine_provider,
+            fine_model=fine_model,
+            pipeline_schema="video-generation-pipeline/v2" if use_v2 else "video-generation-pipeline/v1",
+            use_companion_plans=use_v2,
+            require_controls=False,
+        )
+
+    def build_pipeline_v2(self, image_artifact_ref: str, story_spans: list[str],
+                          shot: dict[str, Any], *, coarse_duration_seconds: int = 5,
+                          crop_start_seconds: int = 0, crop_end_seconds: int | None = None,
+                          missing_segments: list[dict[str, Any]] | None = None,
+                          quality: dict[str, Any] | None = None,
+                          generation_admission: dict[str, Any] | None = None,
+                          action_unit: dict[str, Any] | None = None,
+                          action_metrics: dict[str, Any] | None = None,
+                          action_violations: list[str] | None = None,
+                          scene_control_bundle: dict[str, Any] | None = None,
+                          action_control_bundle: dict[str, Any] | None = None,
+                          observations: dict[str, dict[str, Any]] | None = None,
+                          scene_requirements: dict[str, str] | None = None,
+                          previous_shot: dict[str, Any] | None = None,
+                          coarse_provider: str = "aliyun",
+                          coarse_model: str = "wan",
+                          fine_provider: str = "kling",
+                          fine_model: str = "kling-video") -> dict[str, Any]:
+        """Build a controlled v2 pipeline with strict requests and companion plans.
+
+        Each coarse/fine request remains a closed Rust v1 object.  Its scene
+        and/or action bundle is placed only in a hash-bound companion plan.
+        A runtime must explicitly advertise control-plan support before it can
+        execute that plan; the builder itself does not claim such a runtime is
+        deployed.
+        """
+        return self._build_pipeline(
+            image_artifact_ref, story_spans, shot,
+            coarse_duration_seconds=coarse_duration_seconds,
+            crop_start_seconds=crop_start_seconds,
+            crop_end_seconds=crop_end_seconds,
+            missing_segments=missing_segments,
+            quality=quality,
+            generation_admission=generation_admission,
+            action_unit=action_unit,
+            action_metrics=action_metrics,
+            action_violations=action_violations,
+            scene_control_bundle=scene_control_bundle,
+            action_control_bundle=action_control_bundle,
+            observations=observations,
+            scene_requirements=scene_requirements,
+            previous_shot=previous_shot,
+            coarse_provider=coarse_provider,
+            coarse_model=coarse_model,
+            fine_provider=fine_provider,
+            fine_model=fine_model,
+            pipeline_schema="video-generation-pipeline/v2",
+            use_companion_plans=True,
+            require_controls=True,
+        )
+
+    def _build_pipeline(self, image_artifact_ref: str, story_spans: list[str],
+                        shot: dict[str, Any], *, coarse_duration_seconds: int,
+                        crop_start_seconds: int, crop_end_seconds: int | None,
+                        missing_segments: list[dict[str, Any]] | None,
+                        quality: dict[str, Any] | None,
+                        generation_admission: dict[str, Any] | None,
+                        action_unit: dict[str, Any] | None,
+                        action_metrics: dict[str, Any] | None,
+                        action_violations: list[str] | None,
+                        scene_control_bundle: dict[str, Any] | None,
+                        action_control_bundle: dict[str, Any] | None,
+                        observations: dict[str, dict[str, Any]] | None,
+                        scene_requirements: dict[str, str] | None,
+                        previous_shot: dict[str, Any] | None,
+                        coarse_provider: str, coarse_model: str,
+                        fine_provider: str, fine_model: str,
+                        pipeline_schema: str, use_companion_plans: bool,
+                        require_controls: bool) -> dict[str, Any]:
         if not isinstance(shot, dict):
             raise ValueError("shot must be an object")
         if observations is not None:
@@ -84,6 +211,16 @@ class VideoPromptWorkflow:
             if action_unit is not None and action_unit != bundled_unit:
                 raise ValueError("action unit conflicts with action control bundle")
             action_unit = bundled_unit
+        if controls and not use_companion_plans:
+            raise ValueError("structured controls require build_pipeline_v2")
+        if use_companion_plans and not controls:
+            if require_controls:
+                raise ValueError("build_pipeline_v2 requires at least one structured control bundle")
+            # A custom action unit may be used only as a quality-gate input;
+            # retain the v2 envelope but expose no plan rather than inventing
+            # a control bundle that was never supplied.
+            use_companion_plans = False
+            pipeline_schema = "video-generation-pipeline/v1"
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         self._validate_route(coarse_provider, coarse_model)
@@ -102,7 +239,9 @@ class VideoPromptWorkflow:
         supplements = self._validate_missing_segments(missing_segments or [])
         coarse_request = self._append(image_artifact_ref, story_spans,
                                       self._compose({**shot, "duration_seconds": coarse_duration_seconds}, controls),
-                                      "coarse", **controls)
+                                      "coarse")
+        coarse_control_plan = (build_control_plan(coarse_request, controls)
+                               if use_companion_plans else None)
         coarse = {"stage": "coarse_generation", "provider": coarse_provider,
                   "model": coarse_model, "request": coarse_request}
         crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
@@ -133,22 +272,25 @@ class VideoPromptWorkflow:
                 assessment["failures"].append({"metric": "action_fidelity", "reason": action_assessment["retry_reason"]})
                 self._set_earliest_retry_stage(assessment, "action_translation")
         fine = None
+        fine_control_plan = None
         if assessment["passed"]:
             fine_request = self._append(image_artifact_ref, story_spans,
                                         self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}, controls),
-                                        "fine", **controls)
+                                        "fine")
+            fine_control_plan = (build_control_plan(fine_request, controls)
+                                 if use_companion_plans else None)
             fine = {"stage": "fine_generation", "provider": fine_provider,
                     "model": fine_model, "source_request_id": coarse_request["request_id"],
                     "request": fine_request}
-        result = {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
+        result = {"schema": pipeline_schema, "project_id": self.project_id,
                   "stages": [coarse, crop, supplement, assessment], "fine_request": fine,
                   "retry_history": ([assessment["retry_stage"]] if assessment["retry_stage"] else [])}
         if admission_record is not None:
             result["generation_admission"] = admission_record
-        if scene_control_bundle is not None:
-            result["scene_control_bundle"] = scene_control_bundle
-        if action_control_bundle is not None:
-            result["action_control_bundle"] = action_control_bundle
+        if use_companion_plans:
+            result["control_plans"] = [{"stage": "coarse_generation", "plan": coarse_control_plan}]
+            if fine_control_plan is not None:
+                result["control_plans"].append({"stage": "fine_generation", "plan": fine_control_plan})
         return result
 
     @staticmethod
@@ -184,8 +326,7 @@ class VideoPromptWorkflow:
         return list(spans)
 
     def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str,
-                generation_tier: str | None = None, *, scene_control_bundle=None,
-                action_control_bundle=None):
+                generation_tier: str | None = None):
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         request = {"schema": "video-generation-request/v1", "project_id": self.project_id,
@@ -194,12 +335,9 @@ class VideoPromptWorkflow:
                    "request_id": f"vid_{uuid4().hex}"}
         if generation_tier is not None:
             request["generation_tier"] = generation_tier
-        if scene_control_bundle is not None:
-            request["scene_control_bundle"] = dict(scene_control_bundle)
-        if action_control_bundle is not None:
-            request["action_control_bundle"] = dict(action_control_bundle)
-        self._requests.append(request)
-        return dict(request)
+        normalized = normalize_rust_video_request(request)
+        self._requests.append(deepcopy(normalized))
+        return deepcopy(normalized)
 
     @staticmethod
     def _validate_spans(story_spans: list[str]) -> None:

@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-generation-pipeline-v2.json",
+  "title": "Video generation pipeline v2",
+  "description": "A strict Rust-wire pipeline with hash-bound control companion plans.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "project_id", "stages", "fine_request", "retry_history", "control_plans"],
+  "properties": {
+    "schema": {"const": "video-generation-pipeline/v2"},
+    "project_id": {"type": "string", "minLength": 1},
+    "stages": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "provider", "model", "request"],
+          "properties": {
+            "stage": {"const": "coarse_generation"},
+            "provider": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "request": {"allOf": [{"$ref": "video-generation-request-v1.json"}, {"required": ["generation_tier"], "properties": {"generation_tier": {"const": "coarse"}}}]}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "source_request_id", "start_seconds", "end_seconds"],
+          "properties": {
+            "stage": {"const": "crop"},
+            "source_request_id": {"type": "string", "minLength": 1},
+            "start_seconds": {"type": "number", "minimum": 0},
+            "end_seconds": {"type": "number", "exclusiveMinimum": 0}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "source_request_id", "segments"],
+          "properties": {
+            "stage": {"const": "supplement"},
+            "source_request_id": {"type": "string", "minLength": 1},
+            "segments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["segment_id", "purpose", "duration_seconds", "story_spans", "acceptance"],
+                "properties": {
+                  "segment_id": {"type": "string", "minLength": 1},
+                  "purpose": {"type": "string", "minLength": 1},
+                  "duration_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 30},
+                  "story_spans": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                  "acceptance": {"type": "string", "minLength": 1}
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "source_request_id", "passed", "metrics", "failures", "retry_stage"],
+          "properties": {
+            "stage": {"const": "quality_assessment"},
+            "source_request_id": {"type": "string", "minLength": 1},
+            "passed": {"type": "boolean"},
+            "metrics": {"type": "object"},
+            "failures": {"type": "array"},
+            "retry_stage": {"type": ["string", "null"]},
+            "action_fidelity": {"type": "object"},
+            "scene_control": {"type": "object"},
+            "generation_admission": {"$ref": "generation-admission-v1.json"}
+          }
+        }
+      ],
+      "items": false
+    },
+    "fine_request": {
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stage", "provider", "model", "source_request_id", "request"],
+          "properties": {
+            "stage": {"const": "fine_generation"},
+            "provider": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "source_request_id": {"type": "string", "minLength": 1},
+            "request": {"allOf": [{"$ref": "video-generation-request-v1.json"}, {"required": ["generation_tier"], "properties": {"generation_tier": {"const": "fine"}}}]}
+          }
+        }
+      ]
+    },
+    "retry_history": {
+      "type": "array",
+      "items": {"enum": ["coarse_generation", "crop", "supplement", "action_translation"]}
+    },
+    "generation_admission": {"$ref": "generation-admission-v1.json"},
+    "control_plans": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "plan"],
+        "properties": {
+          "stage": {"enum": ["coarse_generation", "fine_generation"]},
+          "plan": {"$ref": "video-generation-control-plan-v1.json"}
+        }
+      }
+    }
+  }
+}
