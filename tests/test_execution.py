@@ -2,7 +2,9 @@ import base64
 import hashlib
 import json
 import tempfile
+import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from story_video_agent.execution import (
@@ -11,6 +13,68 @@ from story_video_agent.execution import (
 )
 from story_video_agent.rust_bridge import CONTROL_PLAN_CAPABILITY, normalize_gateway_task_status
 from story_video_agent.workflow import VideoPromptWorkflow
+
+
+class CreateThenRaiseProvider(FakeProvider):
+    """Fake provider with an ambiguous create outcome for recovery tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.create_calls: list[str] = []
+        self.raise_once = True
+
+    def create(self, task_id: str) -> None:
+        self.create_calls.append(task_id)
+        super().create(task_id)
+        if self.raise_once:
+            self.raise_once = False
+            raise ConnectionError("response lost after provider accepted create")
+
+
+class BlockingCreateProvider(FakeProvider):
+    """Coordinates a submit/cancel race without making network calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.create_started = threading.Event()
+        self.allow_create = threading.Event()
+        self.cancel_called = threading.Event()
+        self.events: list[str] = []
+
+    def create(self, task_id: str) -> None:
+        self.events.append("create")
+        self.create_started.set()
+        if not self.allow_create.wait(timeout=5):
+            raise TimeoutError("test did not release create")
+        super().create(task_id)
+
+    def cancel(self, task_id: str) -> None:
+        self.events.append("cancel")
+        self.cancel_called.set()
+        super().cancel(task_id)
+
+
+class BlockingPollProvider(FakeProvider):
+    """Coordinates a poll/cancel race with a deterministic success result."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.poll_started = threading.Event()
+        self.allow_poll = threading.Event()
+        self.cancel_called = threading.Event()
+        self.events: list[str] = []
+
+    def poll(self, task_id: str) -> dict:
+        self.events.append("poll")
+        self.poll_started.set()
+        if not self.allow_poll.wait(timeout=5):
+            raise TimeoutError("test did not release poll")
+        return {"state": "succeeded", "content": base64.b64encode(b"race-video").decode()}
+
+    def cancel(self, task_id: str) -> None:
+        self.events.append("cancel")
+        self.cancel_called.set()
+        super().cancel(task_id)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -33,6 +97,35 @@ class ExecutionTests(unittest.TestCase):
         (self.root / "artifacts" / ref.rsplit("/", 1)[1]).write_bytes(b"tampered")
         with self.assertRaises(RuntimeError): self.store.get(ref)
 
+    def test_artifact_publish_failure_does_not_leave_a_partial_digest_file(self):
+        content = b"atomic-video"
+        digest = hashlib.sha256(content).hexdigest()
+        target = self.root / "artifacts" / digest
+        with mock.patch("story_video_agent.execution.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.store.put(content)
+        self.assertFalse(target.exists())
+        self.assertEqual(list((self.root / "artifacts").glob("*.tmp")), [])
+        self.assertEqual(self.store.get(self.store.put(content)), content)
+
+    def test_artifact_store_rejects_a_preexisting_corrupt_digest_file(self):
+        content = b"expected-video"
+        digest = hashlib.sha256(content).hexdigest()
+        target = self.root / "artifacts" / digest
+        target.write_bytes(b"partial")
+        with self.assertRaisesRegex(RuntimeError, "artifact digest collision"):
+            self.store.put(content)
+
+    def test_state_publish_failure_keeps_previous_snapshot_and_cleans_temp(self):
+        cap = self.capability()
+        cap.submit({"request_id": "baseline"})
+        before = (self.root / "state.json").read_bytes()
+        with mock.patch("story_video_agent.execution.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                cap.submit({"request_id": "r1"})
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+        self.assertEqual(list(self.root.glob(".state.json.*.tmp")), [])
+
     def test_submit_is_idempotent_and_budget_is_reserved_then_charged(self):
         cap = self.capability(price_fen=80, budget_fen=100)
         request = {"request_id": "r1"}
@@ -44,6 +137,171 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(task["state"], "succeeded")
         self.assertEqual(cap.state["spent_fen"], 80)
         self.assertEqual(cap.state["reserved_fen"], 0)
+
+    def test_submit_persists_intent_before_an_ambiguous_provider_create(self):
+        provider = CreateThenRaiseProvider()
+        request = {"request_id": "r1"}
+        cap = self.capability(provider, price_fen=80, budget_fen=100)
+
+        with self.assertRaisesRegex(ConnectionError, "response lost"):
+            cap.submit(request)
+
+        persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        task = persisted["tasks"]["r1"]
+        self.assertEqual(task["submission_state"], "pending")
+        self.assertEqual(task["events"], ["submission_intent"])
+        self.assertEqual(persisted["reserved_fen"], 80)
+        self.assertEqual(provider.create_calls, ["r1"])
+
+        recovered = self.capability(provider, price_fen=80, budget_fen=100)
+        resumed = recovered.submit(request)
+        self.assertEqual(resumed["submission_state"], "submitted")
+        self.assertEqual(resumed["events"], ["submission_intent", "submitted"])
+        self.assertEqual(provider.create_calls, ["r1", "r1"])
+        self.assertEqual(recovered.state["reserved_fen"], 80)
+        self.assertEqual(set(recovered.state["tasks"]), {"r1"})
+
+    def test_cancelling_a_pending_submission_keeps_submit_idempotent(self):
+        provider = CreateThenRaiseProvider()
+        request = {"request_id": "r1"}
+        cap = self.capability(provider, price_fen=80, budget_fen=100)
+
+        with self.assertRaisesRegex(ConnectionError, "response lost"):
+            cap.submit(request)
+        cancelled = cap.cancel("r1")
+        repeated = cap.submit(request)
+
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(repeated, cancelled)
+        self.assertEqual(provider.create_calls, ["r1"])
+        self.assertEqual(cap.state["reserved_fen"], 0)
+
+    def test_stale_state_writer_is_rejected_before_provider_create(self):
+        first_provider = FakeProvider()
+        stale_provider = FakeProvider()
+        first = self.capability(first_provider)
+        stale = self.capability(stale_provider)
+
+        first.submit({"request_id": "first"})
+        with self.assertRaisesRegex(RuntimeError, "simulator state changed"):
+            stale.submit({"request_id": "stale"})
+
+        persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(persisted["tasks"]), {"first"})
+        self.assertEqual(stale_provider.polls, {})
+        self.assertEqual(set(stale.state["tasks"]), {"first"})
+
+    def test_stale_state_writer_is_rejected_before_provider_cancel(self):
+        first = self.capability(FakeProvider())
+        first.submit({"request_id": "first"})
+        stale_provider = FakeProvider()
+        stale = self.capability(stale_provider)
+        first.submit({"request_id": "newer"})
+
+        with self.assertRaisesRegex(RuntimeError, "simulator state changed"):
+            stale.cancel("first")
+
+        self.assertEqual(stale_provider.cancelled, set())
+        persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        self.assertFalse(persisted["tasks"]["first"]["cancel_requested"])
+
+    def test_simulator_creates_a_missing_state_parent_before_fencing(self):
+        state_path = self.root / "missing" / "state.json"
+        cap = TrustedCapabilitySimulator(state_path, self.store, FakeProvider())
+        self.assertEqual(cap.submit({"request_id": "nested"})["state"], "queued")
+        self.assertTrue(state_path.exists())
+
+    def test_submit_and_cancel_are_serialized_across_simulator_instances(self):
+        provider = BlockingCreateProvider()
+        submitter = self.capability(provider)
+        submit_error: list[Exception] = []
+
+        def submit() -> None:
+            try:
+                submitter.submit({"request_id": "r1"})
+            except Exception as exc:  # pragma: no cover - surfaced below
+                submit_error.append(exc)
+
+        submit_thread = threading.Thread(target=submit)
+        submit_thread.start()
+        self.assertTrue(provider.create_started.wait(timeout=5))
+
+        canceller = self.capability(provider)
+        cancel_attempted = threading.Event()
+        cancel_error: list[Exception] = []
+
+        def cancel() -> None:
+            cancel_attempted.set()
+            try:
+                canceller.cancel("r1")
+            except Exception as exc:
+                cancel_error.append(exc)
+
+        cancel_thread = threading.Thread(target=cancel)
+        cancel_thread.start()
+        self.assertTrue(cancel_attempted.wait(timeout=5))
+        self.assertFalse(provider.cancel_called.is_set())
+
+        provider.allow_create.set()
+        submit_thread.join(timeout=5)
+        cancel_thread.join(timeout=5)
+        self.assertFalse(submit_thread.is_alive())
+        self.assertFalse(cancel_thread.is_alive())
+        self.assertEqual(submit_error, [])
+        self.assertEqual(len(cancel_error), 1)
+        self.assertIsInstance(cancel_error[0], RuntimeError)
+
+        self.assertEqual(canceller.cancel("r1")["state"], "cancelled")
+        self.assertEqual(provider.events, ["create", "cancel"])
+
+    def test_poll_success_wins_a_concurrent_cancel_before_artifact_commit(self):
+        provider = BlockingPollProvider()
+        poller = self.capability(provider, price_fen=80, budget_fen=100)
+        poller.submit({"request_id": "r1"})
+        canceller = self.capability(provider, price_fen=80, budget_fen=100)
+        poll_result: list[dict] = []
+        poll_error: list[Exception] = []
+
+        def poll() -> None:
+            try:
+                poll_result.append(poller.poll("r1"))
+            except Exception as exc:  # pragma: no cover - surfaced below
+                poll_error.append(exc)
+
+        poll_thread = threading.Thread(target=poll)
+        poll_thread.start()
+        self.assertTrue(provider.poll_started.wait(timeout=5))
+
+        cancel_attempted = threading.Event()
+        cancel_error: list[Exception] = []
+
+        def cancel() -> None:
+            cancel_attempted.set()
+            try:
+                canceller.cancel("r1")
+            except Exception as exc:
+                cancel_error.append(exc)
+
+        cancel_thread = threading.Thread(target=cancel)
+        cancel_thread.start()
+        self.assertTrue(cancel_attempted.wait(timeout=5))
+        self.assertFalse(provider.cancel_called.is_set())
+
+        provider.allow_poll.set()
+        poll_thread.join(timeout=5)
+        cancel_thread.join(timeout=5)
+        self.assertFalse(poll_thread.is_alive())
+        self.assertFalse(cancel_thread.is_alive())
+        self.assertEqual(poll_error, [])
+        self.assertEqual(len(cancel_error), 1)
+        self.assertIsInstance(cancel_error[0], RuntimeError)
+        self.assertEqual(poll_result[0]["state"], "succeeded")
+        self.assertEqual(poller.state["spent_fen"], 80)
+        self.assertEqual(poller.state["reserved_fen"], 0)
+        self.assertEqual(self.store.get(poll_result[0]["artifact_ref"]), b"race-video")
+
+        self.assertEqual(canceller.cancel("r1")["state"], "succeeded")
+        self.assertEqual(provider.events, ["poll"])
 
     def test_submit_records_canonical_fingerprint_and_rejects_request_id_collision(self):
         cap = self.capability(price_fen=80, budget_fen=200)

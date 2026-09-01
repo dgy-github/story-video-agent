@@ -34,6 +34,9 @@ Rust trusted media capability 执行。
 完整的 API 用法、观测 payload 示例、动作单元、失败恢复和真实/模拟边界见
 [`docs/USAGE.md`](docs/USAGE.md)。
 
+持久化、side-effect 顺序、并发围栏及外部项目参考见
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+
 ```powershell
 python -m pip install --editable ".[test]"
 ```
@@ -97,6 +100,16 @@ from story_video_agent.execution import (
 checkpoint 的 revision、receipt 前缀、profile/request hash、artifact lineage、取消和提交标记均
 按 append-only 规则校验；这些本地篡改/恢复测试只能证明模拟状态机的约束，不能证明真实 provider、GPU、
 Rust 进程、远端 CI 或质量模型已经部署。
+
+模拟器的本地持久化采用了一个更明确的 side-effect 顺序：先将预算预留和
+`submission_intent` 写入 state，再调用 `FakeProvider.create()`；取消同样先写
+`cancel_intent`。如果模拟 provider 已接受 create 但响应丢失，恢复只会以同一
+`request_id` 重放其本地幂等 create，而不会再预留一笔预算。`ArtifactStore` 和 state
+snapshot 都先写同目录的唯一临时文件、flush/fsync，再原子发布，避免普通进程中断把半成品
+暴露为 digest target。对于同一台机器上遵循 simulator API 的并发写者，state fingerprint
+和 OS 文件锁会拒绝旧快照，并在触达 create/cancel/poll 前抛出
+`ConcurrentStateUpdateError`；调用方应从已刷新的 state 重试。它不是分布式 lease，也不证明
+第三方 provider、Rust capability 或云端 API 的 exactly-once 语义。
 
 `motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和
 camera tracks，并固定线性位置、最近邻可见性和 relative-progress 重采样语义。构建器只校验

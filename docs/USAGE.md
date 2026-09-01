@@ -102,6 +102,18 @@ cancel_simulated_artifact_pipeline(pipeline, capability, run_id="run-1",
 它不承诺第三方 provider 的 exactly-once 执行，也不替代真实部署下的超时、重试、取消和 artifact-store
 验收。
 
+本地 simulator 对跨 side-effect 边界采取以下顺序：先持久化 `submission_intent` 与预算预留，
+再调用 `FakeProvider.create()`；先持久化 `cancel_intent`，再调用 `FakeProvider.cancel()`。create
+响应丢失后，状态中的 `submission_state: pending` 只能用原 `request_id` 恢复，绝不会再建立第二笔
+本地预算预留。这个重放成立的前提是 `FakeProvider.create(request_id)` 的测试契约幂等；不能据此推断
+Wan、可灵或任意真实 provider 接受相同 request ID 时也具有 exactly-once 保证。
+
+`ArtifactStore` 和 simulator state 都写入同目录的唯一临时文件，在 flush/fsync 后才原子发布；因而普通
+进程中断不会把未完成字节暴露为 content-addressed digest target。对于同一台机器、同一 state file 且
+遵循 simulator API 的并发写者，OS 文件锁与 snapshot fingerprint 在 create/cancel/poll 之前检测旧快照，
+并抛出 `ConcurrentStateUpdateError`，同时把该实例重新载入到当前 state。调用方应从当前 state 重试；
+它不是跨机器 lease、数据库事务或真实 provider 的幂等保证。
+
 ## 4. 观测结果接入场景约束
 
 `observations_to_scene_bundle()` 不运行模型，只解释模型已经产生的 provider-neutral payload：
@@ -240,12 +252,26 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 主项目的 Rust capability 负责真实网络、预算、artifact、重试、取消、超时和恢复。本仓库的 `TrustedCapabilitySimulator` 仅用于本地验证这些状态转换：
 
 - 提交按 `request_id` 幂等，先预留预算，成功后结算。
+- provider side effect 前分别记录 submission/cancel intent；响应或进程中断后的结果仍可能未知，只能
+  用同一 provider idempotency/query 语义协调，不能伪造成功或取消结果。
 - transient error 在 `max_retries` 内重试；耗尽则释放预留金额。
 - 取消和超时是终态，重复调用保持幂等；为兼容 Rust `media-gateway-task-status/v1`，超时编码为 `state: failed`、`error: timeout`，而不是额外的 wire status。
 - 成功下载必须通过 base64 解码和 SHA-256 artifact 完整性校验。
 - 进程重启后从状态文件恢复未完成任务。
 
 模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
+
+### 持久化设计参考
+
+本仓没有引入 Temporal、Prefect、Dagster 或 Restate runtime。以下仅是本地 simulator 与未来 Rust
+trusted capability 的架构参考：Temporal 建议用稳定 idempotency key 重放 Activity；Prefect 用唯一键与
+行锁保护 state transition；Restate 把 side effect 及其结果记入 journal 并维持单写者。对应实现应在
+生产 Rust 边界中把 run state、budget ledger、outbox intent/result 放入同一事务，而不是把这个 Python
+state file 当作生产存储。
+
+- [Temporal Activity idempotency](https://docs.temporal.io/activity-definition.md#idempotency)
+- [Prefect flow-run state transition（固定源码版本）](https://github.com/PrefectHQ/prefect/blob/a37d448a4a6703e3c185bd397f56a7df06fb774d/src/prefect/server/models/flow_runs.py#L589-L656)
+- [Restate journal 与 single-writer 概念](https://docs.restate.dev/foundations/key-concepts.md)
 
 ### RAT-lite 条件路径诊断
 

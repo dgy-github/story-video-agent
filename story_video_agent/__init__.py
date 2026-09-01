@@ -3,7 +3,7 @@
 from .workflow import VideoPromptWorkflow
 from .quality import quality_to_admission_factor
 from .providers import build_provider_intent, map_provider_status, map_provider_error
-from .execution import (ArtifactStore, FakeProvider, TrustedCapabilitySimulator,
+from .execution import (ArtifactStore, ConcurrentStateUpdateError, FakeProvider, TrustedCapabilitySimulator,
                         cancel_simulated_artifact_pipeline,
                         run_simulated_artifact_pipeline, run_simulated_pipeline)
 from .http_adapter import ComfyUIAdapter
@@ -43,7 +43,7 @@ from .run_journal import (
 )
 
 __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status", "map_provider_error",
-           "ArtifactStore", "FakeProvider", "TrustedCapabilitySimulator",
+           "ArtifactStore", "ConcurrentStateUpdateError", "FakeProvider", "TrustedCapabilitySimulator",
            "run_simulated_pipeline", "run_simulated_artifact_pipeline",
            "cancel_simulated_artifact_pipeline"]
 __all__.append("ComfyUIAdapter")

@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
-from typing import Any
+import tempfile
+import threading
+from typing import Any, Iterator
 from uuid import uuid4
 
 from .artifact_lineage import (
@@ -31,6 +35,10 @@ from .run_journal import (
 from .rust_bridge import prepare_rust_execution
 
 
+_STATE_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_STATE_THREAD_LOCKS_GUARD = threading.Lock()
+
+
 class ArtifactStore:
     """Content-addressed immutable storage used by the capability simulator."""
 
@@ -41,11 +49,52 @@ class ArtifactStore:
     def put(self, content: bytes) -> str:
         digest = hashlib.sha256(content).hexdigest()
         target = self.root / digest
-        if target.exists() and target.read_bytes() != content:
-            raise RuntimeError("artifact digest collision")
-        if not target.exists():
-            target.write_bytes(content)
+        if target.exists():
+            if target.read_bytes() != content:
+                raise RuntimeError("artifact digest collision")
+            return f"artifact://sha256/{digest}"
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=self.root, prefix=f".{digest}.", suffix=".tmp",
+        )
+        temporary: Path | None = Path(temporary_name)
+        try:
+            # Keep the digest target invisible until all bytes are flushed.
+            # A failed write can therefore not poison a future content lookup.
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
+            if target.exists():
+                if target.read_bytes() != content:
+                    raise RuntimeError("artifact digest collision")
+            else:
+                os.replace(temporary, target)
+                temporary = None
+                self._fsync_directory()
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
         return f"artifact://sha256/{digest}"
+
+    def _fsync_directory(self) -> None:
+        """Persist the artifact directory entry where the platform allows it."""
+
+        if os.name == "nt":
+            return
+        try:
+            descriptor = os.open(self.root, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
 
     def get(self, ref: str) -> bytes:
         # Parse the complete lowercase-hex reference before joining it to the
@@ -107,6 +156,10 @@ class FakeProvider:
         self.cancelled.add(task_id)
 
 
+class ConcurrentStateUpdateError(RuntimeError):
+    """A stale simulator instance tried to overwrite newer durable state."""
+
+
 class TrustedCapabilitySimulator:
     """Simulates the Rust boundary: persistence, budget, retry, cancellation and artifacts."""
 
@@ -125,15 +178,18 @@ class TrustedCapabilitySimulator:
         self.price_fen = price_fen
         self.max_retries = max_retries
         self.timeout_polls = timeout_polls
+        self._state_fingerprint: str | None = None
         self.state = self._load()
         normalized = self._normalize_state()
         migrated = self._migrate_legacy_timeout_tasks()
-        if normalized or migrated:
+        migrated_submission_state = self._migrate_legacy_submission_states()
+        if normalized or migrated or migrated_submission_state:
             self._save()
 
     def get_run_checkpoint(self, run_id: str) -> dict[str, Any] | None:
         """Load one resumable simulator-only run checkpoint, if present."""
 
+        self._ensure_state_current()
         checkpoint = self.state["runs"].get(run_id)
         if checkpoint is None:
             return None
@@ -154,6 +210,7 @@ class TrustedCapabilitySimulator:
         execution.
         """
 
+        self._ensure_state_current()
         checked = validate_run_checkpoint(checkpoint)
         self._validate_checkpoint_task_bindings(checked)
         self._validate_active_request_ownership(checked)
@@ -185,6 +242,7 @@ class TrustedCapabilitySimulator:
         video-run manifest, which records lineage rather than call history.
         """
 
+        self._ensure_state_current()
         run = self.state["completed_runs"].get(run_id)
         if run is None:
             return None
@@ -283,6 +341,7 @@ class TrustedCapabilitySimulator:
         different request ID to reuse the first task without persisting the raw
         key in the state file.
         """
+        self._ensure_state_current()
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
         request_id = request.get("request_id")
@@ -297,13 +356,13 @@ class TrustedCapabilitySimulator:
         if existing:
             if existing.get("request_fingerprint") != request_fingerprint:
                 raise ValueError("request_id is already bound to a different request")
-            return dict(existing)
+            return dict(self._dispatch_pending_task(existing))
         if idempotency_fingerprint is not None:
             existing = self._task_for_idempotency_key(idempotency_fingerprint)
             if existing:
                 if existing.get("semantic_fingerprint") != semantic_fingerprint:
                     raise ValueError("idempotency_key is already bound to a different request")
-                return dict(existing)
+                return dict(self._dispatch_pending_task(existing))
         if self.state["reserved_fen"] + self.state["spent_fen"] + self.price_fen > self.budget_fen:
             raise RuntimeError("budget_exceeded")
         task = {"request_id": request_id, "state": "queued", "poll_count": 0,
@@ -311,56 +370,83 @@ class TrustedCapabilitySimulator:
                 "request_fingerprint": request_fingerprint,
                 "semantic_fingerprint": semantic_fingerprint,
                 "idempotency_key_fingerprint": idempotency_fingerprint,
-                "events": ["submitted"]}
+                "submission_state": "pending",
+                "cancel_requested": False,
+                "events": ["submission_intent"]}
         self.state["tasks"][request_id] = task
         self.state["reserved_fen"] += self.price_fen
-        self.provider.create(request_id)
+        # Persist the reservation and idempotent submission intent before the
+        # provider boundary.  If the provider accepts a create but its reply
+        # is lost, restart can reconcile the same request ID rather than
+        # reserve and submit a second task.
         self._save()
-        return dict(task)
+        return dict(self._dispatch_pending_task(task))
 
     def poll(self, request_id: str) -> dict[str, Any]:
-        task = self._task(request_id)
-        if task["state"] in self.TERMINAL:
-            return dict(task)
-        task["poll_count"] += 1
-        # Persist the attempt before crossing the provider boundary.  A poll
-        # transport error has an unknown provider outcome; after restart it
-        # must still consume one of this simulator's bounded poll attempts
-        # rather than resetting the timeout counter indefinitely.
-        self._save()
-        if task["poll_count"] > self.timeout_polls:
-            self._finish_timeout(task)
-            return dict(task)
-        response = self.provider.poll(request_id)
-        state = response.get("state")
-        if state in {"queued", "running"}:
-            task["state"] = state
-            task["events"].append(state)
-        elif state == "succeeded":
-            try:
-                content = base64.b64decode(response["content"], validate=True)
-            except Exception as exc:
-                self._retry_or_fail(task, f"invalid_download:{exc.__class__.__name__}")
+        # A poll is also a provider side effect: two workers must not poll and
+        # then race a cancellation/result write.  The simulator intentionally
+        # holds its local single-writer fence through this boundary; the
+        # production Rust capability should use a transactional lease/outbox
+        # instead of holding a database lock across network I/O.
+        with self._state_write_lock():
+            self._ensure_state_current_locked()
+            task = self._task(request_id)
+            if task["state"] in self.TERMINAL:
+                return dict(task)
+            if task.get("submission_state") == "pending":
+                task = self._dispatch_pending_task_locked(request_id)
+            task["poll_count"] += 1
+            # Persist the attempt before crossing the provider boundary.  A
+            # poll transport error has an unknown provider outcome; after
+            # restart it must still consume one bounded poll attempt.
+            self._save_locked()
+            if task["poll_count"] > self.timeout_polls:
+                self._finish_timeout(task, lock_held=True)
+                return dict(task)
+            response = self.provider.poll(request_id)
+            state = response.get("state")
+            if state in {"queued", "running"}:
+                task["state"] = state
+                task["events"].append(state)
+            elif state == "succeeded":
+                try:
+                    content = base64.b64decode(response["content"], validate=True)
+                except Exception as exc:
+                    self._retry_or_fail(
+                        task, f"invalid_download:{exc.__class__.__name__}", lock_held=True,
+                    )
+                else:
+                    task["artifact_ref"] = self.store.put(content)
+                    self._finish(task, "succeeded", charge=True, lock_held=True)
+            elif state == "cancelled":
+                self._finish(task, "cancelled", charge=False, lock_held=True)
+            elif state in {"transient_error", "failed"}:
+                self._retry_or_fail(
+                    task, str(response.get("error", state)), lock_held=True,
+                )
             else:
-                task["artifact_ref"] = self.store.put(content)
-                self._finish(task, "succeeded", charge=True)
-        elif state == "cancelled":
-            self._finish(task, "cancelled", charge=False)
-        elif state in {"transient_error", "failed"}:
-            self._retry_or_fail(task, str(response.get("error", state)))
-        else:
-            self._retry_or_fail(task, "unknown_provider_state")
-        self._save()
-        return dict(task)
+                self._retry_or_fail(task, "unknown_provider_state", lock_held=True)
+            self._save_locked()
+            return dict(task)
 
     def cancel(self, request_id: str) -> dict[str, Any]:
-        task = self._task(request_id)
-        if task["state"] not in self.TERMINAL:
-            self.provider.cancel(request_id)
-            self._finish(task, "cancelled", charge=False)
-        return dict(task)
+        # Keep the local state lock across the provider cancellation call.  In
+        # this simulator that is the single-writer fence: a concurrent submit
+        # cannot observe a pending task and create it after cancellation.
+        with self._state_write_lock():
+            self._ensure_state_current_locked()
+            task = self._task(request_id)
+            if task["state"] not in self.TERMINAL:
+                if not task.get("cancel_requested"):
+                    task["cancel_requested"] = True
+                    task["events"].append("cancel_intent")
+                    self._save_locked()
+                self.provider.cancel(request_id)
+                self._finish(task, "cancelled", charge=False, lock_held=True)
+            return dict(task)
 
-    def _retry_or_fail(self, task: dict[str, Any], error: str) -> None:
+    def _retry_or_fail(self, task: dict[str, Any], error: str, *,
+                       lock_held: bool = False) -> None:
         task["events"].append(f"error:{error}")
         if task["retry_count"] < self.max_retries:
             task["retry_count"] += 1
@@ -368,23 +454,27 @@ class TrustedCapabilitySimulator:
             task["events"].append(f"retry:{task['retry_count']}")
         else:
             task["error"] = error
-            self._finish(task, "failed", charge=False)
+            self._finish(task, "failed", charge=False, lock_held=lock_held)
 
-    def _finish_timeout(self, task: dict[str, Any]) -> None:
+    def _finish_timeout(self, task: dict[str, Any], *, lock_held: bool = False) -> None:
         """Record timeout using the v1-compatible failed status and reason."""
         task["error"] = "timeout"
         task["events"].append("error:timeout")
-        self._finish(task, "failed", charge=False)
+        self._finish(task, "failed", charge=False, lock_held=lock_held)
 
-    def _finish(self, task: dict[str, Any], state: str, *, charge: bool) -> None:
+    def _finish(self, task: dict[str, Any], state: str, *, charge: bool,
+                lock_held: bool = False) -> None:
         if task["reserved_fen"]:
             self.state["reserved_fen"] -= task["reserved_fen"]
             if charge:
                 self.state["spent_fen"] += task["reserved_fen"]
-            task["reserved_fen"] = 0
+        task["reserved_fen"] = 0
         task["state"] = state
         task["events"].append(state)
-        self._save()
+        if lock_held:
+            self._save_locked()
+        else:
+            self._save()
 
     def _task(self, request_id: str) -> dict[str, Any]:
         try:
@@ -419,6 +509,37 @@ class TrustedCapabilitySimulator:
         if len(matches) > 1:
             raise ValueError("idempotency_key is ambiguously bound in persisted state")
         return matches[0] if matches else None
+
+    def _dispatch_pending_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        """Reconcile one durable, simulator-local provider submission intent.
+
+        ``FakeProvider.create`` is keyed by ``request_id`` and is idempotent.
+        Replaying a pending intent is therefore safe in this contract-only
+        simulator, including after a response is lost after provider accept.
+        A production Rust capability must use the provider's verified
+        idempotency/query semantics instead of inheriting this assumption.
+        """
+
+        with self._state_write_lock():
+            return self._dispatch_pending_task_locked(task["request_id"])
+
+    def _dispatch_pending_task_locked(self, request_id: str) -> dict[str, Any]:
+        self._ensure_state_current_locked()
+        task = self._task(request_id)
+        if task["state"] in self.TERMINAL:
+            return task
+        submission_state = task.get("submission_state")
+        if submission_state == "submitted":
+            return task
+        if submission_state != "pending":
+            raise ValueError("simulator task has invalid submission_state")
+        if task.get("cancel_requested"):
+            raise RuntimeError("simulator task has a pending cancellation intent")
+        self.provider.create(task["request_id"])
+        task["submission_state"] = "submitted"
+        task["events"].append("submitted")
+        self._save_locked()
+        return task
 
     def _validate_checkpoint_task_bindings(self, checkpoint: dict[str, Any]) -> None:
         """Fail closed if a durable receipt/profile names another task.
@@ -522,9 +643,12 @@ class TrustedCapabilitySimulator:
 
     def _load(self) -> dict[str, Any]:
         if not self.state_path.exists():
+            self._state_fingerprint = None
             return {"tasks": {}, "reserved_fen": 0, "spent_fen": 0,
                     "runs": {}, "completed_runs": {}}
-        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        encoded = self.state_path.read_bytes()
+        self._state_fingerprint = hashlib.sha256(encoded).hexdigest()
+        state = json.loads(encoded.decode("utf-8"))
         if not isinstance(state, dict):
             raise ValueError("simulator state must be an object")
         return state
@@ -545,6 +669,32 @@ class TrustedCapabilitySimulator:
                 or not isinstance(self.state["reserved_fen"], int)
                 or not isinstance(self.state["spent_fen"], int)):
             raise ValueError("simulator state has invalid top-level fields")
+        return changed
+
+    def _migrate_legacy_submission_states(self) -> bool:
+        """Mark old persisted tasks as already dispatched.
+
+        Older simulator versions only persisted a task after ``create``
+        returned, so every legacy on-disk task already crossed that boundary.
+        Treating it as pending on upgrade could unnecessarily replay a legacy
+        provider call; the new pending state is reserved for durable intents.
+        """
+
+        changed = False
+        for task in self.state["tasks"].values():
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            submission_state = task.get("submission_state")
+            if submission_state is None:
+                task["submission_state"] = "submitted"
+                changed = True
+            elif submission_state not in {"pending", "submitted"}:
+                raise ValueError("simulator task has invalid submission_state")
+            if "cancel_requested" not in task:
+                task["cancel_requested"] = False
+                changed = True
+            elif not isinstance(task["cancel_requested"], bool):
+                raise ValueError("simulator task cancel_requested must be boolean")
         return changed
 
     def _migrate_legacy_timeout_tasks(self) -> bool:
@@ -575,10 +725,127 @@ class TrustedCapabilitySimulator:
         return changed
 
     def _save(self) -> None:
+        """Publish state with a local single-writer fence and atomic replace.
+
+        The fingerprint is an optimistic version check for independently
+        constructed simulator instances.  The OS lock makes the compare and
+        replace one local critical section; a stale writer reloads current
+        state and fails before it can cross a provider boundary.
+        """
+
+        with self._state_write_lock():
+            self._save_locked()
+
+    def _save_locked(self) -> None:
+        """Publish state while the caller owns ``_state_write_lock``."""
+
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.state, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        temporary.replace(self.state_path)
+        encoded = json.dumps(self.state, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        expected_fingerprint = self._state_fingerprint
+        current_fingerprint = self._state_file_fingerprint()
+        if current_fingerprint != expected_fingerprint:
+            self.state = self._load()
+            raise ConcurrentStateUpdateError(
+                "simulator state changed; recreate or retry from the current state"
+            )
+        self._write_state_atomically(encoded)
+        self._state_fingerprint = hashlib.sha256(encoded).hexdigest()
+
+    def _ensure_state_current(self) -> None:
+        """Reject a stale snapshot before a caller can reach provider I/O."""
+
+        with self._state_write_lock():
+            self._ensure_state_current_locked()
+
+    def _ensure_state_current_locked(self) -> None:
+        """Reject a stale snapshot while the caller owns ``_state_write_lock``."""
+
+        if self._state_file_fingerprint() == self._state_fingerprint:
+            return
+        self.state = self._load()
+        raise ConcurrentStateUpdateError(
+            "simulator state changed; recreate or retry from the current state"
+        )
+
+    def _state_file_fingerprint(self) -> str | None:
+        if not self.state_path.exists():
+            return None
+        return hashlib.sha256(self.state_path.read_bytes()).hexdigest()
+
+    def _write_state_atomically(self, encoded: bytes) -> None:
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=self.state_path.parent, prefix=f".{self.state_path.name}.", suffix=".tmp",
+        )
+        temporary: Path | None = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(encoded)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self.state_path)
+            temporary = None
+            self._fsync_state_directory()
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _fsync_state_directory(self) -> None:
+        """Persist the replacement directory entry where the platform allows it."""
+
+        if os.name == "nt":
+            return
+        try:
+            descriptor = os.open(self.state_path.parent, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def _state_write_lock(self) -> Iterator[None]:
+        """Serialise cooperative writers across threads and local processes."""
+
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(self.state_path.absolute())
+        with _STATE_THREAD_LOCKS_GUARD:
+            thread_lock = _STATE_THREAD_LOCKS.setdefault(key, threading.RLock())
+        with thread_lock:
+            lock_path = self.state_path.with_name(f".{self.state_path.name}.lock")
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            locked = False
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    if os.fstat(descriptor).st_size == 0:
+                        os.write(descriptor, b"0")
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                locked = True
+                yield
+            finally:
+                if locked:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
 
 
 def _prepare_pipeline_requests(

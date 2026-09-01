@@ -1,0 +1,75 @@
+# 持久化与执行边界
+
+本文记录当前仓库已经实现的本地 simulator 加固，以及未来 Rust trusted capability 的迁移边界。
+它不把本地 fake provider 或状态文件描述成真实 Wan、可灵、GPU 或云端 exactly-once 执行。
+
+## 当前不变量
+
+一次 provider 任务的本地生命周期按以下顺序落盘：
+
+```text
+budget reservation + submission_intent
+        -> provider create(request_id)
+        -> submitted
+        -> poll attempt persisted
+        -> provider result + artifact publish + budget settlement
+```
+
+取消遵循同样的意图顺序：
+
+```text
+cancel_intent -> provider cancel(request_id) -> cancelled
+```
+
+`ArtifactStore` 使用内容寻址。目标 digest 文件只在同目录临时文件完整写入、flush/fsync
+后通过原子 rename 发布；已有 digest 若内容不同则拒绝覆盖。state snapshot 也使用唯一临时
+文件、flush/fsync、原子 rename、OS 文件锁和 snapshot fingerprint CAS。单机 simulator 的
+submit、poll、cancel 会在 provider side effect 与结果落盘之间保持同一写者围栏，因此旧实例
+不能覆盖新 task、预算或 checkpoint。
+
+### 恢复语义
+
+- `submission_state: pending` 表示 intent 已持久化但 provider create 的结果未知；恢复只重放同一
+  `request_id`。FakeProvider 的 create 是幂等测试契约，真实 provider 必须由 Rust capability
+  验证官方 idempotency/query 语义。
+- provider transport error 不会被伪写成成功或失败；已持久化的 poll 次数、预算预留和 checkpoint
+  会保留，下一次调用负责 reconciliation。
+- 并发旧实例收到 `ConcurrentStateUpdateError` 后会先重载当前 state；调用方必须从新快照重试。
+- checkpoint、任务状态和预算仍在同一个 JSON snapshot 中；没有新增第二个无事务日志。
+
+## 外部模式与适配边界
+
+这些项目用于验证设计方向，不作为本仓运行时依赖：
+
+- [Temporal Activity idempotency](https://docs.temporal.io/activity-definition.md#idempotency)：
+  可重试 Activity 需要稳定的外部幂等键。本仓将 `request_id` 作为 simulator 的重放键。
+- [Prefect flow-run state transition（固定源码版本）](https://github.com/PrefectHQ/prefect/blob/a37d448a4a6703e3c185bd397f56a7df06fb774d/src/prefect/server/models/flow_runs.py#L589-L656)：
+  条件写入和行锁是 revision/fencing 的数据库实现参考。
+- [Dagster run retries](https://docs.dagster.io/deployment/execution/run-retries)：已物化输出可在
+  恢复时复用；本仓用 content-addressed artifact + stage receipt 保留这一路径。
+- [Restate key concepts](https://docs.restate.dev/foundations/key-concepts.md)：journal、side-effect
+  result 和 single-writer 是未来 Rust outbox 的参考；其 exactly-once 只适用于 Restate invocation，
+  不能外推到 Wan 或可灵。
+- [ComfyUI execution history（固定源码版本）](https://github.com/Comfy-Org/ComfyUI/blob/3216c62e9962c3babd28a4dfea6e5aef50b8fe16/execution.py#L619-L824)：
+  说明 provider history/queue 是外部观察面，不应替代本仓的 durable run state。
+
+未来生产实现应在 Rust trusted capability 的同一数据库事务中写入 run state、budget ledger、
+outbox intent/result 和 artifact metadata；跨网络调用使用 lease/epoch 与 provider 官方幂等或
+查询接口。Python simulator 的文件锁只覆盖同机、合作式调用，不适用于多机 worker 或生产密钥。
+锁会跨越 fake provider 调用以验证确定性次序，因此测试 provider 必须有界超时；不要把这一
+实现直接搬到需要及时取消的生产网络路径。
+
+## 证据
+
+本次加固的回归包含：原子 artifact/state 发布失败清理、create 响应丢失后的 intent 恢复、旧
+快照 submit/cancel 拒绝、submit/cancel 交错、poll/cancel 交错以及旧状态字段迁移。验证命令：
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py"
+python -m compileall -q story_video_agent tests
+python -c "import json,pathlib,jsonschema; [jsonschema.Draft202012Validator.check_schema(json.loads(p.read_text(encoding='utf-8'))) for p in pathlib.Path('contracts').rglob('*.json')]"
+git diff --check
+```
+
+测试替身、携带 FFmpeg 的本地媒体测试和 fake HTTP server 都只能证明本地协议/状态机行为；
+真实 provider、真实质量模型、Rust 进程、GPU、远端 Actions 和部署环境仍须单独验收。
