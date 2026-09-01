@@ -71,6 +71,33 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 仍只有图片输入，fine profile 对处理后视频的引用是未来 capability 的 companion，不能宣称已接入
 真实 Wan、可灵、Rust 执行器或质量模型。
 
+模拟 artifact 流水线会在同一个 simulator state 文件中持久化
+`simulated-video-run-checkpoint/v1`。用相同的 `run_id` 再次调用
+`run_simulated_artifact_pipeline()` 可从最后一个已保存阶段继续；
+`cancel_simulated_artifact_pipeline(..., run_id=...)` 会先记录 durable cancel intent，再关闭当前
+阶段；若 provider 任务已经成功或失败，已落盘的任务终态优先（粗生成成功后才取消下一阶段）。
+已完成 run 的重复取消只返回原 manifest。checkpoint 只属于本地模拟器，不是 provider/Rust 生产契约，也不提供
+云端任务的 exactly-once 保证；DashScope adapter 的云端 `cancel()` 仍保持 fail-closed。
+
+例如（仅使用 fake provider，不会产生云端请求）：
+
+```python
+from story_video_agent.execution import (
+    ArtifactStore, FakeProvider, TrustedCapabilitySimulator,
+    cancel_simulated_artifact_pipeline, run_simulated_artifact_pipeline,
+)
+
+# capability = TrustedCapabilitySimulator(state_path, ArtifactStore(store_path), FakeProvider())
+# run_simulated_artifact_pipeline(pipeline, capability,
+#     runtime_capabilities=("video-execution-profile/v1",), run_id="run-1")
+# cancel_simulated_artifact_pipeline(pipeline, capability,
+#     runtime_capabilities=("video-execution-profile/v1",), run_id="run-1")
+```
+
+checkpoint 的 revision、receipt 前缀、profile/request hash、artifact lineage、取消和提交标记均
+按 append-only 规则校验；这些本地篡改/恢复测试只能证明模拟状态机的约束，不能证明真实 provider、GPU、
+Rust 进程、远端 CI 或质量模型已经部署。
+
 `motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和
 camera tracks，并固定线性位置、最近邻可见性和 relative-progress 重采样语义。构建器只校验
 外部检测结果，不调用姿态、物体或相机模型；真实模型接入和权重管理仍属于部署环境。

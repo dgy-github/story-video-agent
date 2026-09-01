@@ -1,6 +1,6 @@
 # Story Video Agent 使用与交接说明
 
-本文档以当前 `main` 分支代码为准。项目是一个 provider-neutral 的视频翻译编排层：它生成可审计的请求、动作约束和场景约束，媒体执行由外部 provider 或主项目 Rust capability 负责。
+本文档以当前 `main` 分支代码为准。项目是一个 provider-neutral 的视频翻译编排层：它生成可审计的请求、动作约束和场景约束，媒体执行由外部 provider 或主项目 Rust capability 负责。文中带有 `simulated` 或 `simulated_contract_only` 的结果都只是本地替身证据，不得当作真实 Wan/可灵、GPU、Rust 生产进程或线上质量模型已经运行的证明。
 
 ## 1. 能力边界
 
@@ -73,6 +73,34 @@ evidence hash 必须闭合。fine receipt 只能消费质量 evidence 实际评�
 所有这些记录固定标记为 `simulated_contract_only` / `simulated: true`。`video-execution-profile/v1`
 中的 fine `source_video` 是未来 Rust capability 的 companion 输入，不会被塞进当前严格的 Rust
 `video-generation-request/v1`。因此它不能作为已调用真实 Wan/可灵、已部署 Rust 或已运行质量模型的证据。
+
+流水线中间状态会和 simulator 的 task/budget 状态一起写入本地状态文件，内部格式为
+`simulated-video-run-checkpoint/v1`。相同 `run_id` 的后续调用会校验 pipeline hash、profile/request
+hash 和已有 receipt 前缀后继续未完成阶段；已写入的 artifact 使用内容寻址，因此重复恢复不会改变其引用。
+取消入口是 `cancel_simulated_artifact_pipeline(pipeline, capability, run_id=..., runtime_capabilities=...)`：
+它只对 checkpoint 当前拥有的 request ID 设置 durable cancel intent；若 provider 任务已经成功、失败或
+取消，任务终态优先，成功的粗生成会先写入成功 receipt，再在下一阶段收口取消。已完成的 run 重复调用
+只返回原 manifest，不重复提交或计费。该 checkpoint 是 simulator 内部格式，不能
+直接交给 Rust/provider；真实云端取消仍由 trusted capability 决定，DashScope Python adapter 未验证取消
+endpoint 时会 fail-closed。
+
+最小调用形态（不会访问网络）：
+
+```python
+from story_video_agent.execution import (
+    cancel_simulated_artifact_pipeline, run_simulated_artifact_pipeline,
+)
+
+runtime = ("video-execution-profile/v1",)
+run_simulated_artifact_pipeline(pipeline, capability, run_id="run-1",
+                                runtime_capabilities=runtime)
+cancel_simulated_artifact_pipeline(pipeline, capability, run_id="run-1",
+                                   runtime_capabilities=runtime)
+```
+
+如果进程在 submit、poll 或本地媒体变换之间退出，恢复证据只覆盖已经原子写入 checkpoint 的阶段；
+它不承诺第三方 provider 的 exactly-once 执行，也不替代真实部署下的超时、重试、取消和 artifact-store
+验收。
 
 ## 4. 观测结果接入场景约束
 
@@ -248,6 +276,11 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 - `generation-admission-v1.json`：RAT-lite 五因素条件路径诊断（仅审计，不授权生成）。
 - `observation-v1.json`：模型观测的统一外壳。
 - `provider-*.json`、`media-gateway-*.json`：provider 和 Rust gateway 边界。
+
+`simulated-video-run-checkpoint-v1.json` 是唯一的 simulator 内部恢复格式：它用于本地
+`TrustedCapabilitySimulator` 的 append-only checkpoint，不是 Rust/provider 生产契约，也不应作为
+外部 API 的稳定输入。其字段必须和 `video-stage-receipt/v1`、`video-execution-profile/v1`、
+`video-quality-evidence/v1` 以及最终 `video-run/v1` 的血缘一致。
 
 契约版本遵循 SemVer 规则：破坏性字段变更必须发布新的主版本标识。
 

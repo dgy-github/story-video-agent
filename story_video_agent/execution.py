@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from .artifact_lineage import (
+    RUN_STAGES,
     artifact_sha256_from_ref,
     build_artifact_descriptor,
     build_quality_evidence,
@@ -18,8 +20,14 @@ from .artifact_lineage import (
     canonical_json_sha256,
     quality_evidence_sha256,
     stage_receipt_sha256,
+    validate_video_run,
 )
 from .control_plan import validate_pipeline_control_plans
+from .run_journal import (
+    build_run_checkpoint,
+    validate_run_checkpoint,
+    validate_run_checkpoint_transition,
+)
 from .rust_bridge import prepare_rust_execution
 
 
@@ -118,8 +126,154 @@ class TrustedCapabilitySimulator:
         self.max_retries = max_retries
         self.timeout_polls = timeout_polls
         self.state = self._load()
-        if self._migrate_legacy_timeout_tasks():
+        normalized = self._normalize_state()
+        migrated = self._migrate_legacy_timeout_tasks()
+        if normalized or migrated:
             self._save()
+
+    def get_run_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        """Load one resumable simulator-only run checkpoint, if present."""
+
+        checkpoint = self.state["runs"].get(run_id)
+        if checkpoint is None:
+            return None
+        checked = validate_run_checkpoint(deepcopy(checkpoint))
+        if checked["run_id"] != run_id:
+            raise ValueError("simulator run checkpoint key does not match its run_id")
+        self._validate_checkpoint_task_bindings(checked)
+        self._validate_active_request_ownership(checked)
+        return checked
+
+    def save_run_checkpoint(self, checkpoint: dict[str, Any]) -> dict[str, Any]:
+        """Atomically persist the next immutable revision of one local run.
+
+        Checkpoints live in the same JSON document as task reservations.  The
+        simulator therefore never writes a second journal that could disagree
+        with its own task state after a process interruption.  This is local
+        at-least-once replay support, not a claim of provider exactly-once
+        execution.
+        """
+
+        checked = validate_run_checkpoint(checkpoint)
+        self._validate_checkpoint_task_bindings(checked)
+        self._validate_active_request_ownership(checked)
+        run_id = checked["run_id"]
+        if run_id in self.state["completed_runs"]:
+            raise ValueError("cannot update a completed simulated video run")
+        existing = self.state["runs"].get(run_id)
+        if existing is not None:
+            previous = validate_run_checkpoint(existing)
+            if previous["run_id"] != run_id:
+                raise ValueError("simulator run checkpoint key does not match its run_id")
+            checked = validate_run_checkpoint_transition(existing, checked)
+        elif checked["revision"] != 1:
+            raise ValueError("new checkpoint revision must be one")
+        self.state["runs"][run_id] = deepcopy(checked)
+        self._save()
+        return deepcopy(checked)
+
+    def get_completed_video_run(self, run_id: str) -> dict[str, Any] | None:
+        """Return one terminal local run manifest without re-submitting work."""
+
+        record = self.get_completed_video_run_record(run_id)
+        return None if record is None else record["run"]
+
+    def get_completed_video_run_record(self, run_id: str) -> dict[str, Any] | None:
+        """Return the terminal manifest plus its immutable submission flag.
+
+        The flag is simulator bookkeeping rather than part of the public
+        video-run manifest, which records lineage rather than call history.
+        """
+
+        run = self.state["completed_runs"].get(run_id)
+        if run is None:
+            return None
+        if isinstance(run, dict) and set(run) == {"run", "submitted"}:
+            if not isinstance(run["submitted"], bool):
+                raise ValueError("completed simulated run submitted flag must be boolean")
+            checked = validate_video_run(deepcopy(run["run"]))
+            if checked["run_id"] != run_id:
+                raise ValueError("completed simulator run key does not match its run_id")
+            return {
+                "run": checked,
+                "submitted": run["submitted"],
+            }
+        # The journal feature is pre-alpha. Retain read compatibility with an
+        # early local state file that stored the manifest directly.
+        checked = validate_video_run(deepcopy(run))
+        if checked["run_id"] != run_id:
+            raise ValueError("completed simulator run key does not match its run_id")
+        return {"run": checked, "submitted": True}
+
+    def complete_video_run(
+        self, run: dict[str, Any], *, pipeline: dict[str, Any], submitted: bool,
+    ) -> dict[str, Any]:
+        """Atomically replace an active checkpoint with a terminal manifest."""
+
+        checked = validate_video_run(run, pipeline=pipeline)
+        if not isinstance(submitted, bool):
+            raise ValueError("completed simulated run submitted flag must be boolean")
+        run_id = checked["run_id"]
+        existing = self.get_completed_video_run_record(run_id)
+        if existing is not None:
+            previous = existing["run"]
+            if canonical_json_sha256(previous) != canonical_json_sha256(checked):
+                raise ValueError("run_id is already bound to a different terminal manifest")
+            if existing["submitted"] != submitted:
+                raise ValueError("run_id is already bound to a different submitted state")
+            return deepcopy(previous)
+        checkpoint = self.state["runs"].get(run_id)
+        if checkpoint is None:
+            raise ValueError("terminal run requires an active checkpoint")
+        checked_checkpoint = validate_run_checkpoint(checkpoint)
+        if checked_checkpoint["run_id"] != run_id:
+            raise ValueError("simulator run checkpoint key does not match its run_id")
+        self._validate_checkpoint_task_bindings(checked_checkpoint)
+        for profile in checked_checkpoint["execution_profiles"]:
+            task = self.state["tasks"].get(profile["request_id"])
+            if task is not None and task.get("state") not in self.TERMINAL:
+                raise ValueError("terminal run cannot retain a non-terminal simulator task")
+        if checked_checkpoint["pipeline_sha256"] != checked["pipeline_sha256"]:
+            raise ValueError("terminal run pipeline hash does not match checkpoint")
+        if checked_checkpoint["state"] != checked["state"] or checked_checkpoint["next_stage"] is not None:
+            raise ValueError("terminal run must be converted from a terminal checkpoint")
+        if checked_checkpoint["current_request_id"] is not None:
+            raise ValueError("terminal checkpoint cannot retain a current request")
+        for field in ("execution_profiles", "receipts", "quality_evidence", "latest_artifact"):
+            if checked_checkpoint[field] != checked[field]:
+                raise ValueError(f"terminal run {field} does not match its checkpoint")
+        self.state["completed_runs"][run_id] = {
+            "run": deepcopy(checked),
+            "submitted": submitted,
+        }
+        del self.state["runs"][run_id]
+        self._save()
+        return deepcopy(checked)
+
+    def request_run_cancel(self, run_id: str) -> dict[str, Any]:
+        """Durably request cancellation of a resumable simulator run.
+
+        The next resume looks up the checkpoint-owned request ID before it
+        calls the provider simulator, preventing a cancellation from being
+        applied to a later unrelated request.
+        """
+
+        checkpoint = self.get_run_checkpoint(run_id)
+        if checkpoint is None:
+            if self.get_completed_video_run(run_id) is not None:
+                raise ValueError("simulated video run is already terminal")
+            raise KeyError("unknown simulated video run")
+        # A process can stop after a terminal receipt is durably written but
+        # before it moves that checkpoint into ``completed_runs``.  There is
+        # no live work left to cancel in that state; let the normal resume
+        # path finalize the terminal manifest without trying to revise it.
+        if checkpoint["state"] != "running":
+            return checkpoint
+        if checkpoint["cancel_requested"]:
+            return checkpoint
+        checkpoint["cancel_requested"] = True
+        checkpoint["revision"] += 1
+        return self.save_run_checkpoint(checkpoint)
 
     def submit(self, request: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
         """Create one task for a canonical request, rejecting ambiguous retries.
@@ -169,6 +323,11 @@ class TrustedCapabilitySimulator:
         if task["state"] in self.TERMINAL:
             return dict(task)
         task["poll_count"] += 1
+        # Persist the attempt before crossing the provider boundary.  A poll
+        # transport error has an unknown provider outcome; after restart it
+        # must still consume one of this simulator's bounded poll attempts
+        # rather than resetting the timeout counter indefinitely.
+        self._save()
         if task["poll_count"] > self.timeout_polls:
             self._finish_timeout(task)
             return dict(task)
@@ -261,10 +420,132 @@ class TrustedCapabilitySimulator:
             raise ValueError("idempotency_key is ambiguously bound in persisted state")
         return matches[0] if matches else None
 
+    def _validate_checkpoint_task_bindings(self, checkpoint: dict[str, Any]) -> None:
+        """Fail closed if a durable receipt/profile names another task.
+
+        The checkpoint carries only request hashes, while the local simulator
+        owns the corresponding task records.  Checking the two sides prevents
+        a hand-edited checkpoint from attaching an existing charged task to a
+        different execution profile during recovery.
+        """
+
+        profiles_by_digest = {
+            canonical_json_sha256(profile): profile
+            for profile in checkpoint["execution_profiles"]
+        }
+        profiles_by_request = {
+            profile["request_id"]: profile
+            for profile in checkpoint["execution_profiles"]
+        }
+        matched_task_ids: set[str] = set()
+        for request_id, profile in profiles_by_request.items():
+            task = self.state["tasks"].get(request_id)
+            if task is not None and task.get("request_fingerprint") != profile["request_sha256"]:
+                raise ValueError("simulator task does not match checkpoint execution profile")
+            if task is not None:
+                matched_task_ids.add(request_id)
+        current_request_id = checkpoint["current_request_id"]
+        if current_request_id is not None and current_request_id not in profiles_by_request:
+            raise ValueError("checkpoint current request has no local execution profile")
+        for receipt in checkpoint["receipts"]:
+            task_id = receipt["provider_task_id"]
+            if task_id is None:
+                continue
+            task = self.state["tasks"].get(task_id)
+            if task is None:
+                raise ValueError("checkpoint receipt names an unknown simulator task")
+            task_state = task.get("state")
+            receipt_status = receipt["status"]
+            if receipt_status == "succeeded":
+                if task_state != "succeeded":
+                    raise ValueError("checkpoint success receipt does not match simulator task state")
+                outputs = receipt["output_artifacts"]
+                artifact_ref = task.get("artifact_ref")
+                if (not isinstance(artifact_ref, str) or not outputs
+                        or outputs[0]["artifact_ref"] != artifact_ref):
+                    raise ValueError("checkpoint success receipt does not match simulator task artifact")
+            elif task_state != receipt_status:
+                raise ValueError("checkpoint terminal receipt does not match simulator task state")
+            profile_digest = receipt["execution_profile_sha256"]
+            if profile_digest is not None:
+                profile = profiles_by_digest.get(profile_digest)
+                if profile is None or task.get("request_fingerprint") != profile["request_sha256"]:
+                    raise ValueError("checkpoint receipt task does not match its execution profile")
+            matched_task_ids.add(task_id)
+        if checkpoint["submitted"] and not matched_task_ids:
+            raise ValueError("submitted checkpoint has no matching simulator task")
+        if checkpoint["state"] != "running":
+            receipts_by_stage = {
+                receipt["stage"]: receipt
+                for receipt in checkpoint["receipts"]
+                if receipt["stage"] in {"coarse_generation", "fine_generation"}
+            }
+            for profile in checkpoint["execution_profiles"]:
+                task = self.state["tasks"].get(profile["request_id"])
+                if task is None:
+                    continue
+                if task.get("state") not in self.TERMINAL:
+                    raise ValueError("terminal checkpoint retains a non-terminal simulator task")
+                receipt = receipts_by_stage.get(profile["stage"])
+                if receipt is None or receipt["provider_task_id"] != profile["request_id"]:
+                    raise ValueError(
+                        "terminal checkpoint profile task is not bound to its generation receipt"
+                    )
+
+    def _validate_active_request_ownership(self, checkpoint: dict[str, Any]) -> None:
+        """Prevent two resumable runs from sharing one provider request.
+
+        A request ID is the simulator's idempotency/charging unit.  If two
+        active checkpoints could claim it, cancelling or resuming one run
+        would mutate the other run's task.  Completed history is deliberately
+        excluded: terminal manifests may retain the same request lineage.
+        """
+
+        if checkpoint["state"] != "running":
+            return
+        run_id = checkpoint["run_id"]
+        request_ids = {profile["request_id"] for profile in checkpoint["execution_profiles"]}
+        for other_run_id, raw_other in self.state["runs"].items():
+            if other_run_id == run_id:
+                continue
+            other = validate_run_checkpoint(raw_other)
+            if other["state"] != "running":
+                continue
+            overlap = request_ids & {
+                profile["request_id"] for profile in other["execution_profiles"]
+            }
+            if overlap:
+                shared = ", ".join(sorted(overlap))
+                raise ValueError(
+                    f"request_id is already owned by active simulated run: {shared}"
+                )
+
     def _load(self) -> dict[str, Any]:
         if not self.state_path.exists():
-            return {"tasks": {}, "reserved_fen": 0, "spent_fen": 0}
-        return json.loads(self.state_path.read_text(encoding="utf-8"))
+            return {"tasks": {}, "reserved_fen": 0, "spent_fen": 0,
+                    "runs": {}, "completed_runs": {}}
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("simulator state must be an object")
+        return state
+
+    def _normalize_state(self) -> bool:
+        """Add journal containers while preserving legacy task-only state."""
+
+        changed = False
+        defaults = {"tasks": {}, "reserved_fen": 0, "spent_fen": 0,
+                    "runs": {}, "completed_runs": {}}
+        for field, default in defaults.items():
+            if field not in self.state:
+                self.state[field] = deepcopy(default)
+                changed = True
+        if (not isinstance(self.state["tasks"], dict)
+                or not isinstance(self.state["runs"], dict)
+                or not isinstance(self.state["completed_runs"], dict)
+                or not isinstance(self.state["reserved_fen"], int)
+                or not isinstance(self.state["spent_fen"], int)):
+            raise ValueError("simulator state has invalid top-level fields")
+        return changed
 
     def _migrate_legacy_timeout_tasks(self) -> bool:
         """Normalize pre-v1-compatible ``timed_out`` records during recovery."""
@@ -438,20 +719,12 @@ def run_simulated_artifact_pipeline(
     source_image_mime_type: str = "image/png", evaluator_id: str = "simulated-quality",
     evaluator_version: str = "video-quality/v1",
 ) -> dict[str, Any]:
-    """Execute a pipeline while recording an artifact-linked receipt chain.
+    """Run an artifact pipeline with durable simulator-only checkpoints.
 
-    This is the stronger companion to :func:`run_simulated_pipeline`.  Every
-    media stage receives the previous stage's immutable artifact descriptor;
-    quality evidence names the exact transformed artifact; and fine
-    generation is only attempted after a passed evidence record.  The strict
-    Rust v1 request remains unchanged, so this function is explicitly
-    ``simulated_contract_only`` until a trusted runtime accepts the execution
-    profile companion for video input.
-
-    The existing control-plan capability gate is still applied first.  A
-    caller must additionally negotiate ``video-execution-profile/v1`` to model
-    a runtime that understands the artifact-bound profile.  No real provider,
-    evaluator, or Rust deployment is implied by either token.
+    Intermediate state is stored with the simulator tasks and budget state.
+    A process may stop after a provider submit, artifact write, or poll and
+    resume the exact stage without submitting another request.  This remains
+    a local contract simulation, not evidence of a real provider or Rust run.
     """
 
     if not isinstance(run_id, str) or not run_id.strip():
@@ -461,13 +734,10 @@ def run_simulated_artifact_pipeline(
     if isinstance(runtime_capabilities, (str, bytes)):
         raise ValueError("runtime_capabilities must be an iterable of strings")
     try:
-        # Materialize once: the preparation phase needs the same capability
-        # set for coarse and fine, and a generator must not disappear midway.
         capabilities = tuple(runtime_capabilities)
     except TypeError as exc:
         raise ValueError("runtime_capabilities must be an iterable of strings") from exc
-    # Reuse the existing wire/control preparation, including strict v1 and
-    # companion-plan validation, before allocating a task or receipt.
+
     coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
         pipeline, capabilities,
     )
@@ -481,7 +751,6 @@ def run_simulated_artifact_pipeline(
             "state": "blocked", "reason": fine_preparation["reason"],
             "preparation": fine_preparation, "submitted": False,
         }
-
     if "video-execution-profile/v1" not in set(capabilities):
         return {
             "state": "blocked",
@@ -494,234 +763,443 @@ def run_simulated_artifact_pipeline(
     if not isinstance(stages, list) or len(stages) != 4:
         raise ValueError("pipeline must contain four ordered stages")
     coarse_stage, crop_stage, supplement_stage, quality_stage = stages
-    source_ref = coarse.get("image_artifact_ref")
-    source_image = build_artifact_descriptor(source_ref, source_image_mime_type)
-    # A content address is not enough for an execution simulation: verify that
-    # its bytes exist and still match before it becomes the lineage root.
-    capability.store.get(source_image["artifact_ref"])
-    profiles: list[dict[str, Any]] = []
-    coarse_profile = build_video_execution_profile(
-        coarse, stage="coarse_generation", profile_id=f"{run_id}_coarse",
-        input_artifacts={"source_image": source_image},
-        route={"provider": coarse_stage["provider"], "model": coarse_stage["model"]},
+    source_image = build_artifact_descriptor(
+        coarse.get("image_artifact_ref"), source_image_mime_type,
     )
-    profiles.append(coarse_profile)
-    receipts: list[dict[str, Any]] = []
+    pipeline_sha256 = canonical_json_sha256(pipeline)
+    controls_simulated = (
+        coarse_preparation["control_plan"] is not None
+        or (fine_preparation is not None and fine_preparation["control_plan"] is not None)
+    )
 
-    def append_receipt(**kwargs: Any) -> dict[str, Any]:
-        receipt = build_stage_receipt(**kwargs)
-        receipts.append(receipt)
-        return receipt
-
-    def parent_digest() -> str | None:
-        return stage_receipt_sha256(receipts[-1]) if receipts else None
-
-    def terminal_run(state: str, *, quality_evidence: dict[str, Any] | None = None,
-                     latest_artifact: dict[str, str] | None = None,
-                     submitted: bool = True) -> dict[str, Any]:
-        run = build_video_run(
-            run_id=run_id, pipeline=pipeline, state=state,
-            execution_profiles=profiles, receipts=receipts,
-            quality_evidence=quality_evidence, latest_artifact=latest_artifact,
-        )
+    def result_for_run(run: dict[str, Any], submitted: bool) -> dict[str, Any]:
         result: dict[str, Any] = {
             "state": run["state"], "run": run, "receipts": run["receipts"],
             "submitted": submitted,
         }
-        if coarse_preparation["control_plan"] is not None or (
-                fine_preparation is not None and fine_preparation["control_plan"] is not None):
+        if controls_simulated:
             result["control_enforcement"] = "simulated_contract_only"
         return result
 
-    # Profile validation happens before submit, so malformed profile data can
-    # never reserve budget or create an orphaned provider task.  A submit
-    # failure (for example, budget exhaustion) is still represented by a
-    # terminal receipt so callers can persist one closed run manifest.
-    try:
-        capability.submit(coarse)
-    except Exception as exc:
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
-            stage="coarse_generation", attempt=1, status="failed",
-            parent_receipt_sha256=None, input_artifacts=[source_image], output_artifacts=[],
-            execution_profile_sha256=canonical_json_sha256(coarse_profile),
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error=f"coarse_execution:{exc.__class__.__name__}", simulated=True,
-        )
-        return terminal_run("failed", submitted=False)
-    coarse_task = _poll_to_terminal(capability, coarse["request_id"])
-    if coarse_task["state"] != "succeeded":
-        failed_state = "cancelled" if coarse_task["state"] == "cancelled" else "failed"
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
-            stage="coarse_generation", attempt=1, status=failed_state,
-            parent_receipt_sha256=None, input_artifacts=[source_image], output_artifacts=[],
-            execution_profile_sha256=canonical_json_sha256(coarse_profile),
-            quality_evidence_sha256_value=None,
-            provider_task_id=coarse_task.get("request_id"),
-            error=str(coarse_task.get("error") or coarse_task["state"]), simulated=True,
-        )
-        return terminal_run(failed_state)
+    completed_record = capability.get_completed_video_run_record(run_id)
+    if completed_record is not None:
+        completed_run = completed_record["run"]
+        if completed_run["pipeline_sha256"] != pipeline_sha256:
+            raise ValueError("run_id is already bound to a different pipeline")
+        validate_video_run(completed_run, pipeline=pipeline)
+        return result_for_run(completed_run, completed_record["submitted"])
 
-    coarse_artifact = build_artifact_descriptor(coarse_task["artifact_ref"], "video/mp4")
-    append_receipt(
-        receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
-        stage="coarse_generation", attempt=1, status="succeeded",
-        parent_receipt_sha256=None, input_artifacts=[source_image],
-        output_artifacts=[coarse_artifact],
-        execution_profile_sha256=canonical_json_sha256(coarse_profile),
-        quality_evidence_sha256_value=None, provider_task_id=coarse_task.get("request_id"),
-        error=None, simulated=True,
+    expected_coarse_profile = build_video_execution_profile(
+        coarse, stage="coarse_generation", profile_id=f"{run_id}_coarse",
+        input_artifacts={"source_image": source_image},
+        route={"provider": coarse_stage["provider"], "model": coarse_stage["model"]},
     )
+    checkpoint = capability.get_run_checkpoint(run_id)
+    if checkpoint is not None:
+        if checkpoint["pipeline_sha256"] != pipeline_sha256:
+            raise ValueError("run_id is already bound to a different pipeline")
+        profiles = checkpoint["execution_profiles"]
+        if (not profiles
+                or canonical_json_sha256(profiles[0])
+                != canonical_json_sha256(expected_coarse_profile)):
+            raise ValueError("checkpoint coarse profile does not match the pipeline")
+    else:
+        # The first submit may only be reached after its content-addressed
+        # source is verified. A resumed run trusts its persisted receipt chain.
+        capability.store.get(source_image["artifact_ref"])
+        checkpoint = build_run_checkpoint(
+            run_id=run_id, pipeline_sha256=pipeline_sha256, state="running",
+            next_stage="coarse_generation", current_request_id=coarse["request_id"],
+            execution_profiles=[expected_coarse_profile], receipts=[],
+            quality_evidence=None, latest_artifact=None, cancel_requested=False,
+            submitted=False, revision=1,
+        )
+        checkpoint = capability.save_run_checkpoint(checkpoint)
 
-    try:
-        coarse_content = capability.store.get(coarse_artifact["artifact_ref"])
-        cropped_content = SimulatedMediaProcessor.crop(
-            coarse_content, crop_stage["start_seconds"], crop_stage["end_seconds"],
-        )
-        cropped_ref = capability.store.put(cropped_content)
-        cropped_artifact = build_artifact_descriptor(cropped_ref, "video/mp4")
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "crop"), run_id=run_id, stage="crop", attempt=1,
-            status="succeeded", parent_receipt_sha256=parent_digest(),
-            input_artifacts=[coarse_artifact], output_artifacts=[cropped_artifact],
-            execution_profile_sha256=None, quality_evidence_sha256_value=None,
-            provider_task_id=None, error=None, simulated=True,
-        )
-    except Exception as exc:
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "crop"), run_id=run_id, stage="crop", attempt=1,
-            status="failed", parent_receipt_sha256=parent_digest(),
-            input_artifacts=[coarse_artifact], output_artifacts=[],
-            execution_profile_sha256=None, quality_evidence_sha256_value=None,
-            provider_task_id=None, error=f"media_transform:{exc}", simulated=True,
-        )
-        return terminal_run("failed")
+    def persist(**changes: Any) -> dict[str, Any]:
+        nonlocal checkpoint
+        candidate = deepcopy(checkpoint)
+        candidate.update(deepcopy(changes))
+        candidate["revision"] = checkpoint["revision"] + 1
+        checkpoint = capability.save_run_checkpoint(candidate)
+        return checkpoint
 
-    try:
-        cropped_content = capability.store.get(cropped_artifact["artifact_ref"])
-        supplemented_content = SimulatedMediaProcessor.supplement(
-            cropped_content, supplement_stage["segments"],
-        )
-        transformed_ref = capability.store.put(
-            SimulatedMediaProcessor.concatenate([supplemented_content]),
-        )
-        transformed_artifact = build_artifact_descriptor(transformed_ref, "video/mp4")
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "supplement"), run_id=run_id,
-            stage="supplement", attempt=1, status="succeeded",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[cropped_artifact],
-            output_artifacts=[transformed_artifact], execution_profile_sha256=None,
-            quality_evidence_sha256_value=None, provider_task_id=None, error=None,
-            simulated=True,
-        )
-    except Exception as exc:
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "supplement"), run_id=run_id,
-            stage="supplement", attempt=1, status="failed",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[cropped_artifact],
-            output_artifacts=[], execution_profile_sha256=None,
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error=f"media_transform:{exc}", simulated=True,
-        )
-        return terminal_run("failed")
+    sentinel = object()
 
-    try:
-        quality_evidence = build_quality_evidence(
-            transformed_artifact, quality_stage, evaluator_id=evaluator_id,
-            evaluator_version=evaluator_version, simulated=True,
-        )
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "quality_assessment"), run_id=run_id,
-            stage="quality_assessment", attempt=1, status="succeeded",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=None,
-            quality_evidence_sha256_value=quality_evidence_sha256(quality_evidence),
-            provider_task_id=None, error=None, simulated=True,
-        )
-    except Exception as exc:
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "quality_assessment"), run_id=run_id,
-            stage="quality_assessment", attempt=1, status="failed",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=None,
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error=f"quality_evidence:{exc}", simulated=True,
-        )
-        return terminal_run("failed")
+    def parent_digest() -> str | None:
+        receipts = checkpoint["receipts"]
+        return stage_receipt_sha256(receipts[-1]) if receipts else None
 
-    if quality_evidence["overall_decision"] != "passed":
-        return terminal_run("quality_rejected", quality_evidence=quality_evidence,
-                            latest_artifact=transformed_artifact)
+    def stage_input(stage: str) -> dict[str, str]:
+        receipts = checkpoint["receipts"]
+        if stage == "coarse_generation":
+            return source_image
+        if not receipts:
+            raise ValueError("stage input is unavailable before the first receipt")
+        previous = receipts[-1]
+        if stage == "fine_generation":
+            return previous["input_artifacts"][0]
+        return previous["output_artifacts"][0]
 
-    fine = pipeline.get("fine_request")
-    if not isinstance(fine, dict) or not isinstance(fine.get("request"), dict):
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
-            stage="fine_generation", attempt=1, status="failed",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=None,
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error="fine_request_missing_after_quality_pass", simulated=True,
+    def record(
+        receipt: dict[str, Any], *, terminal_state: str | None = None,
+        quality_evidence: Any = sentinel, latest_artifact: Any = sentinel,
+    ) -> None:
+        receipts = checkpoint["receipts"] + [receipt]
+        next_stage = None if terminal_state is not None else RUN_STAGES[len(receipts)]
+        persist(
+            state=terminal_state or "running", next_stage=next_stage,
+            current_request_id=None, receipts=receipts,
+            quality_evidence=(
+                checkpoint["quality_evidence"]
+                if quality_evidence is sentinel else quality_evidence
+            ),
+            latest_artifact=(
+                checkpoint["latest_artifact"]
+                if latest_artifact is sentinel else latest_artifact
+            ),
         )
-        return terminal_run("failed", quality_evidence=quality_evidence)
-    try:
-        fine_request = fine_preparation["request"] if fine_preparation is not None else fine["request"]
-        fine_profile = build_video_execution_profile(
-            fine_request, stage="fine_generation", profile_id=f"{run_id}_fine",
-            input_artifacts={"source_video": transformed_artifact},
-            route={"provider": fine["provider"], "model": fine["model"]},
+
+    def finish_terminal() -> dict[str, Any]:
+        run = build_video_run(
+            run_id=run_id, pipeline=pipeline, state=checkpoint["state"],
+            execution_profiles=checkpoint["execution_profiles"],
+            receipts=checkpoint["receipts"],
+            quality_evidence=checkpoint["quality_evidence"],
+            latest_artifact=checkpoint["latest_artifact"],
         )
-    except Exception as exc:
-        # This path happens after quality has passed but before an executable
-        # profile exists.  It still needs a terminal receipt so the completed
-        # coarse/crop/supplement/quality lineage is never left open.
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
-            stage="fine_generation", attempt=1, status="failed",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=None,
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error=f"fine_profile:{exc.__class__.__name__}", simulated=True,
+        stored = capability.complete_video_run(
+            run, pipeline=pipeline, submitted=checkpoint["submitted"],
         )
-        return terminal_run("failed", quality_evidence=quality_evidence)
-    profiles.append(fine_profile)
-    try:
-        capability.submit(fine_request)
-        fine_task = _poll_to_terminal(capability, fine_request["request_id"])
-    except Exception as exc:
-        # A provider submit/poll error after earlier stages have succeeded must
-        # be recorded in the same append-only run rather than escaping as an
-        # exception that leaves no terminal manifest for recovery.
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
-            stage="fine_generation", attempt=1, status="failed",
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=canonical_json_sha256(fine_profile),
-            quality_evidence_sha256_value=None, provider_task_id=None,
-            error=f"fine_execution:{exc.__class__.__name__}", simulated=True,
+        return result_for_run(stored, checkpoint["submitted"])
+
+    def cancel_current_stage() -> dict[str, Any] | None:
+        stage = checkpoint["next_stage"]
+        if stage is None:
+            raise ValueError("running checkpoint has no stage to cancel")
+        input_artifact = stage_input(stage)
+        provider_task_id = None
+        task_state = "cancelled"
+        task_error = "run_cancelled"
+        task_artifact: dict[str, str] | None = None
+        if stage in {"coarse_generation", "fine_generation"}:
+            request_id = checkpoint["current_request_id"]
+            if request_id is not None:
+                # Check local ownership before invoking the provider.  A
+                # provider-side KeyError (or any other transport failure) is
+                # not evidence that the local task is absent and must remain
+                # observable to the caller with the cancel intent durable.
+                task = capability.state["tasks"].get(request_id)
+                if task is not None:
+                    if not checkpoint["submitted"]:
+                        persist(submitted=True)
+                    provider_task_id = task.get("request_id") or request_id
+                    if task.get("state") not in capability.TERMINAL:
+                        task = capability.cancel(request_id)
+                    task_state = task.get("state")
+                    if task_state not in capability.TERMINAL:
+                        raise ValueError("simulator cancel returned a non-terminal task")
+                    task_error = str(
+                        task.get("error")
+                        or ("run_cancelled" if task_state == "cancelled" else task_state)
+                    )
+                    if task_state == "succeeded":
+                        artifact_ref = task.get("artifact_ref")
+                        if not isinstance(artifact_ref, str):
+                            raise ValueError("succeeded simulator task has no artifact")
+                        task_artifact = build_artifact_descriptor(artifact_ref, "video/mp4")
+                        capability.store.get(task_artifact["artifact_ref"])
+        profile_digest = None
+        for profile in checkpoint["execution_profiles"]:
+            if profile["stage"] == stage:
+                profile_digest = canonical_json_sha256(profile)
+                break
+        if task_state == "succeeded":
+            assert task_artifact is not None
+            receipt = build_stage_receipt(
+                receipt_id=_receipt_id(run_id, stage), run_id=run_id, stage=stage,
+                attempt=1, status="succeeded", parent_receipt_sha256=parent_digest(),
+                input_artifacts=[input_artifact], output_artifacts=[task_artifact],
+                execution_profile_sha256=profile_digest,
+                quality_evidence_sha256_value=None, provider_task_id=provider_task_id,
+                error=None, simulated=True,
+            )
+            if stage == "fine_generation":
+                record(
+                    receipt, terminal_state="succeeded", latest_artifact=task_artifact,
+                )
+                return finish_terminal()
+            # The succeeded provider task wins this stage's cancellation race.
+            # Keep the durable cancel intent so the next stage is cancelled on
+            # the same pass through the state machine.
+            record(receipt)
+            return None
+
+        terminal_state = "cancelled" if task_state == "cancelled" else "failed"
+        receipt = build_stage_receipt(
+            receipt_id=_receipt_id(run_id, stage), run_id=run_id, stage=stage,
+            attempt=1, status=terminal_state, parent_receipt_sha256=parent_digest(),
+            input_artifacts=[input_artifact], output_artifacts=[],
+            execution_profile_sha256=profile_digest,
+            quality_evidence_sha256_value=None, provider_task_id=provider_task_id,
+            error=task_error, simulated=True,
         )
-        return terminal_run("failed", quality_evidence=quality_evidence)
-    if fine_task["state"] != "succeeded":
-        failed_state = "cancelled" if fine_task["state"] == "cancelled" else "failed"
-        append_receipt(
-            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
-            stage="fine_generation", attempt=1, status=failed_state,
-            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-            output_artifacts=[], execution_profile_sha256=canonical_json_sha256(fine_profile),
-            quality_evidence_sha256_value=None, provider_task_id=fine_task.get("request_id"),
-            error=str(fine_task.get("error") or fine_task["state"]), simulated=True,
+        record(receipt, terminal_state=terminal_state)
+        return finish_terminal()
+
+    def failure_receipt(
+        stage: str, input_artifact: dict[str, str], error: str,
+        profile: dict[str, Any] | None = None, provider_task_id: str | None = None,
+        state: str = "failed",
+    ) -> dict[str, Any]:
+        return build_stage_receipt(
+            receipt_id=_receipt_id(run_id, stage), run_id=run_id, stage=stage,
+            attempt=1, status=state, parent_receipt_sha256=parent_digest(),
+            input_artifacts=[input_artifact], output_artifacts=[],
+            execution_profile_sha256=(
+                canonical_json_sha256(profile) if profile is not None else None
+            ),
+            quality_evidence_sha256_value=None, provider_task_id=provider_task_id,
+            error=error, simulated=True,
         )
-        return terminal_run(failed_state, quality_evidence=quality_evidence)
-    fine_artifact = build_artifact_descriptor(fine_task["artifact_ref"], "video/mp4")
-    append_receipt(
-        receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
-        stage="fine_generation", attempt=1, status="succeeded",
-        parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
-        output_artifacts=[fine_artifact],
-        execution_profile_sha256=canonical_json_sha256(fine_profile),
-        quality_evidence_sha256_value=None, provider_task_id=fine_task.get("request_id"),
-        error=None, simulated=True,
+
+    def run_generation(
+        stage: str, request: dict[str, Any], profile: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if checkpoint["current_request_id"] != request["request_id"]:
+            if checkpoint["current_request_id"] is not None:
+                raise ValueError("checkpoint current request does not match the pipeline request")
+            persist(current_request_id=request["request_id"])
+        if checkpoint["cancel_requested"]:
+            return cancel_current_stage()
+        error_prefix = "coarse" if stage == "coarse_generation" else "fine"
+        try:
+            capability.submit(request)
+        except Exception as exc:
+            # ``submit`` persists its task reservation before returning.  A
+            # transport-style exception can therefore happen after a durable
+            # task exists (the local equivalent of an ambiguous provider
+            # submit).  Closing the run here would strand that task and its
+            # reserved budget because a later call would only return the
+            # terminal run.  Keep the checkpoint resumable instead; the next
+            # invocation retries the same request ID idempotently.
+            if request["request_id"] in capability.state["tasks"]:
+                if not checkpoint["submitted"]:
+                    persist(submitted=True)
+                raise
+            receipt = failure_receipt(
+                stage, stage_input(stage),
+                f"{error_prefix}_execution:{exc.__class__.__name__}", profile,
+            )
+            record(receipt, terminal_state="failed")
+            return finish_terminal()
+        if not checkpoint["submitted"]:
+            persist(submitted=True)
+        # A poll exception is an unknown-outcome boundary: the task may still
+        # be running, may already have emitted an artifact, or may become
+        # terminal after the exception.  The current request ID and submitted
+        # flag are already durable, so propagate the exception and let a later
+        # invocation resume it rather than writing a false terminal receipt.
+        task = _poll_to_terminal(capability, request["request_id"])
+        if task["state"] != "succeeded":
+            terminal_state = "cancelled" if task["state"] == "cancelled" else "failed"
+            receipt = failure_receipt(
+                stage, stage_input(stage),
+                str(task.get("error") or task["state"]), profile,
+                provider_task_id=task.get("request_id"), state=terminal_state,
+            )
+            record(receipt, terminal_state=terminal_state)
+            return finish_terminal()
+        artifact = build_artifact_descriptor(task["artifact_ref"], "video/mp4")
+        capability.store.get(artifact["artifact_ref"])
+        receipt = build_stage_receipt(
+            receipt_id=_receipt_id(run_id, stage), run_id=run_id, stage=stage,
+            attempt=1, status="succeeded", parent_receipt_sha256=parent_digest(),
+            input_artifacts=[stage_input(stage)], output_artifacts=[artifact],
+            execution_profile_sha256=canonical_json_sha256(profile),
+            quality_evidence_sha256_value=None, provider_task_id=task.get("request_id"),
+            error=None, simulated=True,
+        )
+        terminal_state = "succeeded" if stage == "fine_generation" else None
+        record(
+            receipt, terminal_state=terminal_state,
+            latest_artifact=artifact if terminal_state is not None else sentinel,
+        )
+        return finish_terminal() if terminal_state is not None else None
+
+    while checkpoint["state"] == "running":
+        stage = checkpoint["next_stage"]
+        if stage == "coarse_generation":
+            result = run_generation(
+                "coarse_generation", coarse, checkpoint["execution_profiles"][0],
+            )
+            if result is not None:
+                return result
+        elif stage == "crop":
+            if checkpoint["cancel_requested"]:
+                result = cancel_current_stage()
+                if result is not None:
+                    return result
+                continue
+            input_artifact = stage_input("crop")
+            try:
+                content = capability.store.get(input_artifact["artifact_ref"])
+                cropped = SimulatedMediaProcessor.crop(
+                    content, crop_stage["start_seconds"], crop_stage["end_seconds"],
+                )
+                output_artifact = build_artifact_descriptor(
+                    capability.store.put(cropped), "video/mp4",
+                )
+                receipt = build_stage_receipt(
+                    receipt_id=_receipt_id(run_id, "crop"), run_id=run_id, stage="crop",
+                    attempt=1, status="succeeded", parent_receipt_sha256=parent_digest(),
+                    input_artifacts=[input_artifact], output_artifacts=[output_artifact],
+                    execution_profile_sha256=None, quality_evidence_sha256_value=None,
+                    provider_task_id=None, error=None, simulated=True,
+                )
+            except Exception as exc:
+                record(
+                    failure_receipt("crop", input_artifact, f"media_transform:{exc}"),
+                    terminal_state="failed",
+                )
+                return finish_terminal()
+            record(receipt)
+        elif stage == "supplement":
+            if checkpoint["cancel_requested"]:
+                result = cancel_current_stage()
+                if result is not None:
+                    return result
+                continue
+            input_artifact = stage_input("supplement")
+            try:
+                content = capability.store.get(input_artifact["artifact_ref"])
+                supplemented = SimulatedMediaProcessor.supplement(
+                    content, supplement_stage["segments"],
+                )
+                output_artifact = build_artifact_descriptor(
+                    capability.store.put(SimulatedMediaProcessor.concatenate([supplemented])),
+                    "video/mp4",
+                )
+                receipt = build_stage_receipt(
+                    receipt_id=_receipt_id(run_id, "supplement"), run_id=run_id,
+                    stage="supplement", attempt=1, status="succeeded",
+                    parent_receipt_sha256=parent_digest(),
+                    input_artifacts=[input_artifact], output_artifacts=[output_artifact],
+                    execution_profile_sha256=None, quality_evidence_sha256_value=None,
+                    provider_task_id=None, error=None, simulated=True,
+                )
+            except Exception as exc:
+                record(
+                    failure_receipt("supplement", input_artifact, f"media_transform:{exc}"),
+                    terminal_state="failed",
+                )
+                return finish_terminal()
+            record(receipt)
+        elif stage == "quality_assessment":
+            if checkpoint["cancel_requested"]:
+                result = cancel_current_stage()
+                if result is not None:
+                    return result
+                continue
+            input_artifact = stage_input("quality_assessment")
+            try:
+                evidence = build_quality_evidence(
+                    input_artifact, quality_stage, evaluator_id=evaluator_id,
+                    evaluator_version=evaluator_version, simulated=True,
+                )
+                receipt = build_stage_receipt(
+                    receipt_id=_receipt_id(run_id, "quality_assessment"), run_id=run_id,
+                    stage="quality_assessment", attempt=1, status="succeeded",
+                    parent_receipt_sha256=parent_digest(),
+                    input_artifacts=[input_artifact], output_artifacts=[],
+                    execution_profile_sha256=None,
+                    quality_evidence_sha256_value=quality_evidence_sha256(evidence),
+                    provider_task_id=None, error=None, simulated=True,
+                )
+            except Exception as exc:
+                record(
+                    failure_receipt(
+                        "quality_assessment", input_artifact,
+                        f"quality_evidence:{exc}",
+                    ),
+                    terminal_state="failed",
+                )
+                return finish_terminal()
+            if evidence["overall_decision"] != "passed":
+                record(
+                    receipt, terminal_state="quality_rejected",
+                    quality_evidence=evidence, latest_artifact=input_artifact,
+                )
+                return finish_terminal()
+            record(receipt, quality_evidence=evidence)
+        elif stage == "fine_generation":
+            fine = pipeline.get("fine_request")
+            input_artifact = stage_input("fine_generation")
+            if not isinstance(fine, dict) or not isinstance(fine.get("request"), dict):
+                record(
+                    failure_receipt(
+                        "fine_generation", input_artifact,
+                        "fine_request_missing_after_quality_pass",
+                    ),
+                    terminal_state="failed",
+                )
+                return finish_terminal()
+            fine_request = (
+                fine_preparation["request"]
+                if fine_preparation is not None else fine["request"]
+            )
+            try:
+                expected_fine_profile = build_video_execution_profile(
+                    fine_request, stage="fine_generation", profile_id=f"{run_id}_fine",
+                    input_artifacts={"source_video": input_artifact},
+                    route={"provider": fine["provider"], "model": fine["model"]},
+                )
+            except Exception as exc:
+                record(
+                    failure_receipt(
+                        "fine_generation", input_artifact,
+                        f"fine_profile:{exc.__class__.__name__}",
+                    ),
+                    terminal_state="failed",
+                )
+                return finish_terminal()
+            fine_profiles = [
+                profile for profile in checkpoint["execution_profiles"]
+                if profile["stage"] == "fine_generation"
+            ]
+            if fine_profiles:
+                fine_profile = fine_profiles[0]
+                if canonical_json_sha256(fine_profile) != canonical_json_sha256(expected_fine_profile):
+                    raise ValueError("checkpoint fine profile does not match the pipeline")
+            else:
+                fine_profile = expected_fine_profile
+                persist(
+                    execution_profiles=checkpoint["execution_profiles"] + [fine_profile],
+                    current_request_id=fine_request["request_id"],
+                )
+            result = run_generation("fine_generation", fine_request, fine_profile)
+            if result is not None:
+                return result
+        else:
+            raise ValueError("checkpoint has an unsupported next stage")
+    return finish_terminal()
+
+
+def cancel_simulated_artifact_pipeline(
+    pipeline: dict[str, Any], capability: TrustedCapabilitySimulator, *,
+    runtime_capabilities: Any = (), run_id: str,
+    source_image_mime_type: str = "image/png", evaluator_id: str = "simulated-quality",
+    evaluator_version: str = "video-quality/v1",
+) -> dict[str, Any]:
+    """Request durable cancellation and close the run with a cancelled receipt."""
+
+    # Cancellation of an already terminal run is an idempotent read.  Delegate
+    # to the normal resume entry point so it still proves the supplied
+    # pipeline matches the terminal manifest before returning it.
+    if capability.get_completed_video_run_record(run_id) is None:
+        capability.request_run_cancel(run_id)
+    return run_simulated_artifact_pipeline(
+        pipeline, capability, runtime_capabilities=runtime_capabilities,
+        run_id=run_id, source_image_mime_type=source_image_mime_type,
+        evaluator_id=evaluator_id, evaluator_version=evaluator_version,
     )
-    return terminal_run("succeeded", quality_evidence=quality_evidence,
-                        latest_artifact=fine_artifact)

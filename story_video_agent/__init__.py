@@ -4,6 +4,7 @@ from .workflow import VideoPromptWorkflow
 from .quality import quality_to_admission_factor
 from .providers import build_provider_intent, map_provider_status, map_provider_error
 from .execution import (ArtifactStore, FakeProvider, TrustedCapabilitySimulator,
+                        cancel_simulated_artifact_pipeline,
                         run_simulated_artifact_pipeline, run_simulated_pipeline)
 from .http_adapter import ComfyUIAdapter
 from .comfy_workflow import build_video_workflow
@@ -36,10 +37,15 @@ from .artifact_lineage import (ARTIFACT_DESCRIPTOR_SCHEMA, EXECUTION_PROFILE_SCH
 from .admission import (ADMISSION_FACTORS, ADMISSION_SCHEMA, FACTOR_STATES,
                         admission_from_scene_control, build_generation_admission,
                         validate_generation_admission)
+from .run_journal import (
+    CHECKPOINT_SCHEMA, build_run_checkpoint, validate_run_checkpoint,
+    validate_run_checkpoint_transition,
+)
 
 __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status", "map_provider_error",
            "ArtifactStore", "FakeProvider", "TrustedCapabilitySimulator",
-           "run_simulated_pipeline", "run_simulated_artifact_pipeline"]
+           "run_simulated_pipeline", "run_simulated_artifact_pipeline",
+           "cancel_simulated_artifact_pipeline"]
 __all__.append("ComfyUIAdapter")
 __all__.append("build_video_workflow")
 __all__.append("FFmpegMediaProcessor")
@@ -71,3 +77,5 @@ __all__.extend(["ADMISSION_FACTORS", "ADMISSION_SCHEMA", "FACTOR_STATES",
                 "admission_from_scene_control", "build_generation_admission",
                 "validate_generation_admission"])
 __all__.append("quality_to_admission_factor")
+__all__.extend(["CHECKPOINT_SCHEMA", "build_run_checkpoint", "validate_run_checkpoint",
+                "validate_run_checkpoint_transition"])

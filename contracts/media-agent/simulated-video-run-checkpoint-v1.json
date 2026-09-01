@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/simulated-video-run-checkpoint-v1.json",
+  "title": "Simulator-only resumable video run checkpoint v1",
+  "description": "Internal local checkpoint; it is not a Rust/provider execution contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "pipeline_sha256", "state", "next_stage", "current_request_id", "execution_profiles", "receipts", "quality_evidence", "latest_artifact", "cancel_requested", "submitted", "revision"],
+  "properties": {
+    "schema": {"const": "simulated-video-run-checkpoint/v1"},
+    "run_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "pipeline_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "state": {"enum": ["running", "succeeded", "quality_rejected", "failed", "cancelled"]},
+    "next_stage": {"enum": ["coarse_generation", "crop", "supplement", "quality_assessment", "fine_generation", null]},
+    "current_request_id": {"type": ["string", "null"], "minLength": 1},
+    "execution_profiles": {"type": "array", "items": {"$ref": "video-execution-profile-v1.json"}},
+    "receipts": {"type": "array", "items": {"$ref": "video-stage-receipt-v1.json"}},
+    "quality_evidence": {"anyOf": [{"$ref": "video-quality-evidence-v1.json"}, {"type": "null"}]},
+    "latest_artifact": {"anyOf": [{"$ref": "video-artifact-v1.json"}, {"type": "null"}]},
+    "cancel_requested": {"type": "boolean"},
+    "submitted": {"type": "boolean"},
+    "revision": {"type": "integer", "minimum": 1}
+  }
+}
