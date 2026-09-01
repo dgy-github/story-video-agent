@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-quality-evidence-v1.json",
+  "title": "Artifact-bound video quality evidence v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "evaluated_artifact", "evaluator", "dimensions", "gate_failures", "overall_decision", "assessment_sha256"],
+  "properties": {
+    "schema": {"const": "video-quality-evidence/v1"},
+    "evaluated_artifact": {"$ref": "video-artifact-v1.json"},
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "simulated"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "simulated": {"type": "boolean"}
+      }
+    },
+    "dimensions": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "score", "threshold", "decision"],
+        "properties": {
+          "name": {"enum": ["story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free"]},
+          "score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "threshold": {"type": "number", "minimum": 0, "maximum": 1},
+          "decision": {"enum": ["passed", "below_threshold", "missing_or_invalid"]}
+        }
+      }
+    },
+    "gate_failures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["metric", "reason"],
+        "properties": {
+          "metric": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "overall_decision": {"enum": ["passed", "rejected"]},
+    "assessment_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-artifact-v1.json",
+  "title": "Content-addressed video execution artifact v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "artifact_ref", "sha256", "mime_type"],
+  "properties": {
+    "schema": {"const": "video-artifact/v1"},
+    "artifact_ref": {"type": "string", "pattern": "^artifact://sha256/[0-9a-f]{64}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "mime_type": {"enum": ["image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm"]}
+  }
+}

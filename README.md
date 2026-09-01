@@ -63,6 +63,18 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 任务状态轮询、下载校验、预算预留/结算、重试、取消、超时、状态文件恢复，以及确定性的裁剪、
 补段和拼接字节变换。模拟器用于验证编排和失败恢复，不代表真实视频编码、供应商 API 或 AI 质量模型。
 
+需要验证媒体血缘时可使用 `run_simulated_artifact_pipeline()`。它要求显式传入
+`video-execution-profile/v1`（受控 pipeline 还需 `video-generation-control-plan/v1`），并生成
+`video-artifact/v1`、`video-execution-profile/v1`、`video-stage-receipt/v1`、
+`video-quality-evidence/v1` 和 `video-run/v1`。每个阶段的输入、输出、父回执和质量证据都绑定到
+不可变 artifact；这仍是本地 `simulated_contract_only` 合约测试。当前锁定的 Rust v1 request
+仍只有图片输入，fine profile 对处理后视频的引用是未来 capability 的 companion，不能宣称已接入
+真实 Wan、可灵、Rust 执行器或质量模型。
+
+`motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和
+camera tracks，并固定线性位置、最近邻可见性和 relative-progress 重采样语义。构建器只校验
+外部检测结果，不调用姿态、物体或相机模型；真实模型接入和权重管理仍属于部署环境。
+
 ## 自托管开源 HTTP 后端
 
 项目提供 `ComfyUIAdapter`，对接自托管 ComfyUI 的本地 HTTP API：提交 API workflow 到

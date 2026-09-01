@@ -11,8 +11,8 @@
 | DashScope 任务取消 | fail-closed | 未验证 endpoint | 官方取消语义 |
 | ComfyUI HTTP adapter | 已实现 | 本地 fake HTTP 测试 | GPU 节点和模型工作流部署 |
 | FFmpeg 裁剪/补段/拼接 | 已实现本地媒体处理 | 携带 FFmpeg 的真实 MP4 测试 | AI 生成素材质量 |
-| artifact 存储、预算、重试、恢复 | 已实现模拟 trusted capability | 端到端模拟测试 | 主项目 Rust 生产进程 |
-| 动作单元与骨架轨迹 | 已实现确定性参考模型 | bundle/schema/轨迹测试 | 真实姿态模型推理 |
+| artifact 血缘、预算、重试、恢复 | 已实现模拟 trusted capability 与 append-only receipt | 端到端模拟/篡改拒绝测试 | 主项目 Rust 生产进程 |
+| 动作单元、骨架与 motion track | 已实现确定性参考模型和 source-bound 轨迹契约 | bundle/schema/轨迹测试 | 真实姿态模型推理 |
 | 观测 → 场景约束 | 已实现 v2 证据门禁解释器 | 观测转换与缺证据拒绝测试 | MediaPipe、YOLO、ByteTrack 等真实模型输出 |
 | 视觉质量模型 | 只有指标门禁 | fail-closed 测试 | 真实质量检测模型 |
 | GitHub Actions | workflow 已提交并推送 | 本地配置检查；最新远端运行未全绿 | GitHub 远端运行结果 |
@@ -60,6 +60,19 @@ pipeline = workflow.build_pipeline(
 4. `quality_assessment`：所有质量指标都达到阈值才允许精生成。
 
 达标时 `pipeline["fine_request"]` 才非空，默认路由为 `kling/kling-video`。返回值是 intent，不是视频文件；必须交给可信 Rust capability 或显式 adapter 执行。
+
+### Artifact 驱动的本地模拟执行
+
+`run_simulated_artifact_pipeline()` 是普通模拟器的血缘增强版。它要求显式模拟 capability
+`video-execution-profile/v1`；若 pipeline 带 scene/action controls，还需要
+`video-generation-control-plan/v1`。其输出是 `video-run/v1`，其中每一阶段都有
+`video-stage-receipt/v1`：输入/输出 artifact、父 receipt hash、generation profile hash 和质量
+evidence hash 必须闭合。fine receipt 只能消费质量 evidence 实际评估过的处理后视频，质量拒绝、
+预算不足和本地执行错误都会形成终态 receipt。
+
+所有这些记录固定标记为 `simulated_contract_only` / `simulated: true`。`video-execution-profile/v1`
+中的 fine `source_video` 是未来 Rust capability 的 companion 输入，不会被塞进当前严格的 Rust
+`video-generation-request/v1`。因此它不能作为已调用真实 Wan/可灵、已部署 Rust 或已运行质量模型的证据。
 
 ## 4. 观测结果接入场景约束
 
@@ -169,6 +182,11 @@ scene/action bundle 时会自动选择 v2。`build_request()` 只构造严格 Ru
 如果只传入内置 `action_unit`，工作流会自动生成确定性 `action_control_bundle` 并放入 v2
 companion plan；动作指标缺失或低于阈值、镜像方向、缺阶段、接触断裂等硬失败都会阻止精生成，
 并记录 `action_translation` 返工阶段。
+
+外部姿态、物体或相机检测器的结果可使用 `build_motion_track()` 封装为 `motion-track/v1`。它将
+actor joint、object、camera 三类轨迹绑定到源视频 artifact，显式记录 source/render 半开时间区间、
+fps、帧号、逐点可见性/置信度和固定重采样规则（linear position + nearest visibility +
+relative-progress）。构建器不运行任何模型；它只是未来视频约束 capability 的可验证输入。
 
 ## 6. Provider 与密钥边界
 

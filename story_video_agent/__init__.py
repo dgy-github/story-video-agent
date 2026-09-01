@@ -3,7 +3,8 @@
 from .workflow import VideoPromptWorkflow
 from .quality import quality_to_admission_factor
 from .providers import build_provider_intent, map_provider_status, map_provider_error
-from .execution import ArtifactStore, FakeProvider, TrustedCapabilitySimulator, run_simulated_pipeline
+from .execution import (ArtifactStore, FakeProvider, TrustedCapabilitySimulator,
+                        run_simulated_artifact_pipeline, run_simulated_pipeline)
 from .http_adapter import ComfyUIAdapter
 from .comfy_workflow import build_video_workflow
 from .media_ffmpeg import FFmpegMediaProcessor
@@ -21,12 +22,24 @@ from .scene_constraints import (build_scene_control_bundle, validate_scene_contr
                                 validate_scene_control_bundle_v2, validate_scene_requirements,
                                 assess_scene_control, SCENE_REQUIREMENT_GROUPS)
 from .observations import observations_to_scene_inputs, observations_to_scene_bundle
+from .motion_track import (MOTION_TRACK_SCHEMA, TRACK_KINDS, DEFAULT_COORDINATE_SPACE,
+                           DEFAULT_RESAMPLING,
+                           build_motion_track, validate_motion_track)
+from .artifact_lineage import (ARTIFACT_DESCRIPTOR_SCHEMA, EXECUTION_PROFILE_SCHEMA,
+                               QUALITY_EVIDENCE_SCHEMA, STAGE_RECEIPT_SCHEMA,
+                               VIDEO_RUN_SCHEMA, artifact_sha256_from_ref,
+                               build_artifact_descriptor, validate_artifact_descriptor,
+                               build_video_execution_profile,
+                               validate_video_execution_profile, build_quality_evidence,
+                               validate_quality_evidence, build_stage_receipt,
+                               validate_stage_receipt, build_video_run, validate_video_run)
 from .admission import (ADMISSION_FACTORS, ADMISSION_SCHEMA, FACTOR_STATES,
                         admission_from_scene_control, build_generation_admission,
                         validate_generation_admission)
 
 __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status", "map_provider_error",
-           "ArtifactStore", "FakeProvider", "TrustedCapabilitySimulator", "run_simulated_pipeline"]
+           "ArtifactStore", "FakeProvider", "TrustedCapabilitySimulator",
+           "run_simulated_pipeline", "run_simulated_artifact_pipeline"]
 __all__.append("ComfyUIAdapter")
 __all__.append("build_video_workflow")
 __all__.append("FFmpegMediaProcessor")
@@ -44,6 +57,16 @@ __all__.extend(["build_scene_control_bundle", "validate_scene_control_bundle",
                 "validate_scene_control_bundle_v2", "validate_scene_requirements",
                 "assess_scene_control", "SCENE_REQUIREMENT_GROUPS"])
 __all__.extend(["observations_to_scene_inputs", "observations_to_scene_bundle"])
+__all__.extend(["MOTION_TRACK_SCHEMA", "TRACK_KINDS", "DEFAULT_COORDINATE_SPACE",
+                "DEFAULT_RESAMPLING",
+                "build_motion_track", "validate_motion_track"])
+__all__.extend(["ARTIFACT_DESCRIPTOR_SCHEMA", "EXECUTION_PROFILE_SCHEMA",
+                "QUALITY_EVIDENCE_SCHEMA", "STAGE_RECEIPT_SCHEMA", "VIDEO_RUN_SCHEMA",
+                "artifact_sha256_from_ref", "build_artifact_descriptor",
+                "validate_artifact_descriptor", "build_video_execution_profile",
+                "validate_video_execution_profile", "build_quality_evidence",
+                "validate_quality_evidence", "build_stage_receipt",
+                "validate_stage_receipt", "build_video_run", "validate_video_run"])
 __all__.extend(["ADMISSION_FACTORS", "ADMISSION_SCHEMA", "FACTOR_STATES",
                 "admission_from_scene_control", "build_generation_admission",
                 "validate_generation_admission"])

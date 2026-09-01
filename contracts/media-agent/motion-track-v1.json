@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/motion-track-v1.json",
+  "title": "Source-bound motion track v1",
+  "description": "An auditable, half-open source/render motion track. Semantic cross-field checks, including digest binding and frame alignment, are enforced by the trusted validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "source", "render", "coordinate_space", "resampling", "extractor", "tracks"],
+  "properties": {
+    "schema": {"const": "motion-track/v1"},
+    "source": {"$ref": "#/$defs/source"},
+    "render": {"$ref": "#/$defs/timing"},
+    "coordinate_space": {"$ref": "#/$defs/coordinateSpace"},
+    "resampling": {"$ref": "#/$defs/resampling"},
+    "extractor": {"$ref": "#/$defs/extractor"},
+    "tracks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/track"}
+    }
+  },
+  "$defs": {
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_seconds", "end_seconds", "frame_rate", "frame_count"],
+      "properties": {
+        "start_seconds": {"type": "number", "minimum": 0},
+        "end_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "frame_rate": {"type": "number", "minimum": 1, "maximum": 240},
+        "frame_count": {"type": "integer", "minimum": 2, "maximum": 1000000}
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_ref", "sha256", "start_seconds", "end_seconds", "frame_rate", "frame_count"],
+      "properties": {
+        "artifact_ref": {"type": "string", "pattern": "^artifact://sha256/[0-9a-f]{64}$"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "start_seconds": {"type": "number", "minimum": 0},
+        "end_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "frame_rate": {"type": "number", "minimum": 1, "maximum": 240},
+        "frame_count": {"type": "integer", "minimum": 2, "maximum": 1000000}
+      }
+    },
+    "coordinateSpace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dimensions", "x_axis", "y_axis", "origin", "units"],
+      "properties": {
+        "dimensions": {"const": 2},
+        "x_axis": {"const": "right"},
+        "y_axis": {"const": "down"},
+        "origin": {"const": "top_left"},
+        "units": {"const": "normalized_image"}
+      }
+    },
+    "resampling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "visibility_policy", "time_mapping"],
+      "properties": {
+        "method": {"const": "linear"},
+        "visibility_policy": {"const": "nearest"},
+        "time_mapping": {"const": "relative_progress"}
+      }
+    },
+    "extractor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$", "maxLength": 128},
+        "version": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$", "maxLength": 128}
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_time_seconds", "render_time_seconds", "source_frame", "render_frame", "x", "y", "visibility", "confidence"],
+      "properties": {
+        "source_time_seconds": {"type": "number", "minimum": 0},
+        "render_time_seconds": {"type": "number", "minimum": 0},
+        "source_frame": {"type": "integer", "minimum": 0},
+        "render_frame": {"type": "integer", "minimum": 0},
+        "x": {"type": "number", "minimum": 0, "maximum": 1},
+        "y": {"type": "number", "minimum": 0, "maximum": 1},
+        "visibility": {"type": "number", "minimum": 0, "maximum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sample_count", "visible_sample_count", "mean_confidence", "minimum_confidence"],
+      "properties": {
+        "sample_count": {"type": "integer", "minimum": 2},
+        "visible_sample_count": {"type": "integer", "minimum": 1},
+        "mean_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["track_id", "kind", "subject_id", "samples", "quality"],
+      "properties": {
+        "track_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$"},
+        "kind": {"enum": ["actor_joint", "object", "camera"]},
+        "subject_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$"},
+        "joint_name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$"},
+        "samples": {"type": "array", "minItems": 2, "items": {"$ref": "#/$defs/sample"}},
+        "quality": {"$ref": "#/$defs/quality"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "actor_joint"}}, "required": ["kind"]},
+          "then": {"required": ["joint_name"]}
+        },
+        {
+          "if": {"properties": {"kind": {"enum": ["object", "camera"]}}, "required": ["kind"]},
+          "then": {"not": {"required": ["joint_name"]}}
+        }
+      ]
+    }
+  }
+}

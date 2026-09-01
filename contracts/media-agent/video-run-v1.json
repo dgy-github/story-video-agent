@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-run-v1.json",
+  "title": "Artifact-lineage video run v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "pipeline_sha256", "mode", "state", "execution_profiles", "receipts", "quality_evidence", "latest_artifact"],
+  "properties": {
+    "schema": {"const": "video-run/v1"},
+    "run_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "pipeline_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "mode": {"const": "simulated_contract_only"},
+    "state": {"enum": ["succeeded", "quality_rejected", "failed", "cancelled"]},
+    "execution_profiles": {"type": "array", "minItems": 1, "items": {"$ref": "video-execution-profile-v1.json"}},
+    "receipts": {"type": "array", "minItems": 1, "items": {"$ref": "video-stage-receipt-v1.json"}},
+    "quality_evidence": {"anyOf": [{"$ref": "video-quality-evidence-v1.json"}, {"type": "null"}]},
+    "latest_artifact": {"anyOf": [{"$ref": "video-artifact-v1.json"}, {"type": "null"}]}
+  }
+}

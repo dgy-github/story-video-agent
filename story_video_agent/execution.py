@@ -6,7 +6,19 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from .artifact_lineage import (
+    artifact_sha256_from_ref,
+    build_artifact_descriptor,
+    build_quality_evidence,
+    build_stage_receipt,
+    build_video_execution_profile,
+    build_video_run,
+    canonical_json_sha256,
+    quality_evidence_sha256,
+    stage_receipt_sha256,
+)
 from .control_plan import validate_pipeline_control_plans
 from .rust_bridge import prepare_rust_execution
 
@@ -28,10 +40,10 @@ class ArtifactStore:
         return f"artifact://sha256/{digest}"
 
     def get(self, ref: str) -> bytes:
-        prefix = "artifact://sha256/"
-        if not ref.startswith(prefix) or len(ref) != len(prefix) + 64:
-            raise ValueError("invalid artifact reference")
-        digest = ref[len(prefix):]
+        # Parse the complete lowercase-hex reference before joining it to the
+        # filesystem root.  A length/prefix-only check would allow path
+        # separators or traversal characters into the storage lookup.
+        digest = artifact_sha256_from_ref(ref)
         content = (self.root / digest).read_bytes()
         if hashlib.sha256(content).hexdigest() != digest:
             raise RuntimeError("artifact integrity check failed")
@@ -402,3 +414,314 @@ def run_simulated_pipeline(
     if simulated_controls:
         result["control_enforcement"] = "simulated_contract_only"
     return result
+
+
+def _poll_to_terminal(capability: TrustedCapabilitySimulator, request_id: str) -> dict[str, Any]:
+    """Poll one simulator task through its durable terminal state."""
+
+    task = capability.poll(request_id)
+    while task["state"] not in capability.TERMINAL:
+        task = capability.poll(request_id)
+    return task
+
+
+def _receipt_id(run_id: str, stage: str) -> str:
+    # Keep IDs deterministic within one run while remaining safe for the
+    # portable receipt contract.  The run itself is still explicitly chosen by
+    # the caller, so a replay can preserve the same lineage identifiers.
+    return f"{run_id}_{stage}"
+
+
+def run_simulated_artifact_pipeline(
+    pipeline: dict[str, Any], capability: TrustedCapabilitySimulator, *,
+    runtime_capabilities: Any = (), run_id: str | None = None,
+    source_image_mime_type: str = "image/png", evaluator_id: str = "simulated-quality",
+    evaluator_version: str = "video-quality/v1",
+) -> dict[str, Any]:
+    """Execute a pipeline while recording an artifact-linked receipt chain.
+
+    This is the stronger companion to :func:`run_simulated_pipeline`.  Every
+    media stage receives the previous stage's immutable artifact descriptor;
+    quality evidence names the exact transformed artifact; and fine
+    generation is only attempted after a passed evidence record.  The strict
+    Rust v1 request remains unchanged, so this function is explicitly
+    ``simulated_contract_only`` until a trusted runtime accepts the execution
+    profile companion for video input.
+
+    The existing control-plan capability gate is still applied first.  A
+    caller must additionally negotiate ``video-execution-profile/v1`` to model
+    a runtime that understands the artifact-bound profile.  No real provider,
+    evaluator, or Rust deployment is implied by either token.
+    """
+
+    if not isinstance(run_id, str) or not run_id.strip():
+        run_id = f"run_{uuid4().hex}"
+    if not isinstance(source_image_mime_type, str):
+        raise ValueError("source_image_mime_type must be a supported MIME type")
+    if isinstance(runtime_capabilities, (str, bytes)):
+        raise ValueError("runtime_capabilities must be an iterable of strings")
+    try:
+        # Materialize once: the preparation phase needs the same capability
+        # set for coarse and fine, and a generator must not disappear midway.
+        capabilities = tuple(runtime_capabilities)
+    except TypeError as exc:
+        raise ValueError("runtime_capabilities must be an iterable of strings") from exc
+    # Reuse the existing wire/control preparation, including strict v1 and
+    # companion-plan validation, before allocating a task or receipt.
+    coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
+        pipeline, capabilities,
+    )
+    if coarse_preparation["state"] == "blocked":
+        return {
+            "state": "blocked", "reason": coarse_preparation["reason"],
+            "preparation": coarse_preparation, "submitted": False,
+        }
+    if fine_preparation is not None and fine_preparation["state"] == "blocked":
+        return {
+            "state": "blocked", "reason": fine_preparation["reason"],
+            "preparation": fine_preparation, "submitted": False,
+        }
+
+    if "video-execution-profile/v1" not in set(capabilities):
+        return {
+            "state": "blocked",
+            "reason": "runtime_does_not_support_execution_profiles",
+            "required_capability": "video-execution-profile/v1",
+            "submitted": False,
+        }
+
+    stages = pipeline.get("stages")
+    if not isinstance(stages, list) or len(stages) != 4:
+        raise ValueError("pipeline must contain four ordered stages")
+    coarse_stage, crop_stage, supplement_stage, quality_stage = stages
+    source_ref = coarse.get("image_artifact_ref")
+    source_image = build_artifact_descriptor(source_ref, source_image_mime_type)
+    # A content address is not enough for an execution simulation: verify that
+    # its bytes exist and still match before it becomes the lineage root.
+    capability.store.get(source_image["artifact_ref"])
+    profiles: list[dict[str, Any]] = []
+    coarse_profile = build_video_execution_profile(
+        coarse, stage="coarse_generation", profile_id=f"{run_id}_coarse",
+        input_artifacts={"source_image": source_image},
+        route={"provider": coarse_stage["provider"], "model": coarse_stage["model"]},
+    )
+    profiles.append(coarse_profile)
+    receipts: list[dict[str, Any]] = []
+
+    def append_receipt(**kwargs: Any) -> dict[str, Any]:
+        receipt = build_stage_receipt(**kwargs)
+        receipts.append(receipt)
+        return receipt
+
+    def parent_digest() -> str | None:
+        return stage_receipt_sha256(receipts[-1]) if receipts else None
+
+    def terminal_run(state: str, *, quality_evidence: dict[str, Any] | None = None,
+                     latest_artifact: dict[str, str] | None = None,
+                     submitted: bool = True) -> dict[str, Any]:
+        run = build_video_run(
+            run_id=run_id, pipeline=pipeline, state=state,
+            execution_profiles=profiles, receipts=receipts,
+            quality_evidence=quality_evidence, latest_artifact=latest_artifact,
+        )
+        result: dict[str, Any] = {
+            "state": run["state"], "run": run, "receipts": run["receipts"],
+            "submitted": submitted,
+        }
+        if coarse_preparation["control_plan"] is not None or (
+                fine_preparation is not None and fine_preparation["control_plan"] is not None):
+            result["control_enforcement"] = "simulated_contract_only"
+        return result
+
+    # Profile validation happens before submit, so malformed profile data can
+    # never reserve budget or create an orphaned provider task.  A submit
+    # failure (for example, budget exhaustion) is still represented by a
+    # terminal receipt so callers can persist one closed run manifest.
+    try:
+        capability.submit(coarse)
+    except Exception as exc:
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
+            stage="coarse_generation", attempt=1, status="failed",
+            parent_receipt_sha256=None, input_artifacts=[source_image], output_artifacts=[],
+            execution_profile_sha256=canonical_json_sha256(coarse_profile),
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error=f"coarse_execution:{exc.__class__.__name__}", simulated=True,
+        )
+        return terminal_run("failed", submitted=False)
+    coarse_task = _poll_to_terminal(capability, coarse["request_id"])
+    if coarse_task["state"] != "succeeded":
+        failed_state = "cancelled" if coarse_task["state"] == "cancelled" else "failed"
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
+            stage="coarse_generation", attempt=1, status=failed_state,
+            parent_receipt_sha256=None, input_artifacts=[source_image], output_artifacts=[],
+            execution_profile_sha256=canonical_json_sha256(coarse_profile),
+            quality_evidence_sha256_value=None,
+            provider_task_id=coarse_task.get("request_id"),
+            error=str(coarse_task.get("error") or coarse_task["state"]), simulated=True,
+        )
+        return terminal_run(failed_state)
+
+    coarse_artifact = build_artifact_descriptor(coarse_task["artifact_ref"], "video/mp4")
+    append_receipt(
+        receipt_id=_receipt_id(run_id, "coarse_generation"), run_id=run_id,
+        stage="coarse_generation", attempt=1, status="succeeded",
+        parent_receipt_sha256=None, input_artifacts=[source_image],
+        output_artifacts=[coarse_artifact],
+        execution_profile_sha256=canonical_json_sha256(coarse_profile),
+        quality_evidence_sha256_value=None, provider_task_id=coarse_task.get("request_id"),
+        error=None, simulated=True,
+    )
+
+    try:
+        coarse_content = capability.store.get(coarse_artifact["artifact_ref"])
+        cropped_content = SimulatedMediaProcessor.crop(
+            coarse_content, crop_stage["start_seconds"], crop_stage["end_seconds"],
+        )
+        cropped_ref = capability.store.put(cropped_content)
+        cropped_artifact = build_artifact_descriptor(cropped_ref, "video/mp4")
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "crop"), run_id=run_id, stage="crop", attempt=1,
+            status="succeeded", parent_receipt_sha256=parent_digest(),
+            input_artifacts=[coarse_artifact], output_artifacts=[cropped_artifact],
+            execution_profile_sha256=None, quality_evidence_sha256_value=None,
+            provider_task_id=None, error=None, simulated=True,
+        )
+    except Exception as exc:
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "crop"), run_id=run_id, stage="crop", attempt=1,
+            status="failed", parent_receipt_sha256=parent_digest(),
+            input_artifacts=[coarse_artifact], output_artifacts=[],
+            execution_profile_sha256=None, quality_evidence_sha256_value=None,
+            provider_task_id=None, error=f"media_transform:{exc}", simulated=True,
+        )
+        return terminal_run("failed")
+
+    try:
+        cropped_content = capability.store.get(cropped_artifact["artifact_ref"])
+        supplemented_content = SimulatedMediaProcessor.supplement(
+            cropped_content, supplement_stage["segments"],
+        )
+        transformed_ref = capability.store.put(
+            SimulatedMediaProcessor.concatenate([supplemented_content]),
+        )
+        transformed_artifact = build_artifact_descriptor(transformed_ref, "video/mp4")
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "supplement"), run_id=run_id,
+            stage="supplement", attempt=1, status="succeeded",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[cropped_artifact],
+            output_artifacts=[transformed_artifact], execution_profile_sha256=None,
+            quality_evidence_sha256_value=None, provider_task_id=None, error=None,
+            simulated=True,
+        )
+    except Exception as exc:
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "supplement"), run_id=run_id,
+            stage="supplement", attempt=1, status="failed",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[cropped_artifact],
+            output_artifacts=[], execution_profile_sha256=None,
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error=f"media_transform:{exc}", simulated=True,
+        )
+        return terminal_run("failed")
+
+    try:
+        quality_evidence = build_quality_evidence(
+            transformed_artifact, quality_stage, evaluator_id=evaluator_id,
+            evaluator_version=evaluator_version, simulated=True,
+        )
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "quality_assessment"), run_id=run_id,
+            stage="quality_assessment", attempt=1, status="succeeded",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=None,
+            quality_evidence_sha256_value=quality_evidence_sha256(quality_evidence),
+            provider_task_id=None, error=None, simulated=True,
+        )
+    except Exception as exc:
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "quality_assessment"), run_id=run_id,
+            stage="quality_assessment", attempt=1, status="failed",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=None,
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error=f"quality_evidence:{exc}", simulated=True,
+        )
+        return terminal_run("failed")
+
+    if quality_evidence["overall_decision"] != "passed":
+        return terminal_run("quality_rejected", quality_evidence=quality_evidence,
+                            latest_artifact=transformed_artifact)
+
+    fine = pipeline.get("fine_request")
+    if not isinstance(fine, dict) or not isinstance(fine.get("request"), dict):
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
+            stage="fine_generation", attempt=1, status="failed",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=None,
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error="fine_request_missing_after_quality_pass", simulated=True,
+        )
+        return terminal_run("failed", quality_evidence=quality_evidence)
+    try:
+        fine_request = fine_preparation["request"] if fine_preparation is not None else fine["request"]
+        fine_profile = build_video_execution_profile(
+            fine_request, stage="fine_generation", profile_id=f"{run_id}_fine",
+            input_artifacts={"source_video": transformed_artifact},
+            route={"provider": fine["provider"], "model": fine["model"]},
+        )
+    except Exception as exc:
+        # This path happens after quality has passed but before an executable
+        # profile exists.  It still needs a terminal receipt so the completed
+        # coarse/crop/supplement/quality lineage is never left open.
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
+            stage="fine_generation", attempt=1, status="failed",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=None,
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error=f"fine_profile:{exc.__class__.__name__}", simulated=True,
+        )
+        return terminal_run("failed", quality_evidence=quality_evidence)
+    profiles.append(fine_profile)
+    try:
+        capability.submit(fine_request)
+        fine_task = _poll_to_terminal(capability, fine_request["request_id"])
+    except Exception as exc:
+        # A provider submit/poll error after earlier stages have succeeded must
+        # be recorded in the same append-only run rather than escaping as an
+        # exception that leaves no terminal manifest for recovery.
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
+            stage="fine_generation", attempt=1, status="failed",
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=canonical_json_sha256(fine_profile),
+            quality_evidence_sha256_value=None, provider_task_id=None,
+            error=f"fine_execution:{exc.__class__.__name__}", simulated=True,
+        )
+        return terminal_run("failed", quality_evidence=quality_evidence)
+    if fine_task["state"] != "succeeded":
+        failed_state = "cancelled" if fine_task["state"] == "cancelled" else "failed"
+        append_receipt(
+            receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
+            stage="fine_generation", attempt=1, status=failed_state,
+            parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+            output_artifacts=[], execution_profile_sha256=canonical_json_sha256(fine_profile),
+            quality_evidence_sha256_value=None, provider_task_id=fine_task.get("request_id"),
+            error=str(fine_task.get("error") or fine_task["state"]), simulated=True,
+        )
+        return terminal_run(failed_state, quality_evidence=quality_evidence)
+    fine_artifact = build_artifact_descriptor(fine_task["artifact_ref"], "video/mp4")
+    append_receipt(
+        receipt_id=_receipt_id(run_id, "fine_generation"), run_id=run_id,
+        stage="fine_generation", attempt=1, status="succeeded",
+        parent_receipt_sha256=parent_digest(), input_artifacts=[transformed_artifact],
+        output_artifacts=[fine_artifact],
+        execution_profile_sha256=canonical_json_sha256(fine_profile),
+        quality_evidence_sha256_value=None, provider_task_id=fine_task.get("request_id"),
+        error=None, simulated=True,
+    )
+    return terminal_run("succeeded", quality_evidence=quality_evidence,
+                        latest_artifact=fine_artifact)

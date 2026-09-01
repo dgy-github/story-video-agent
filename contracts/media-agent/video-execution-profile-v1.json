@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/video-execution-profile-v1.json",
+  "title": "Artifact-bound video execution profile v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "profile_id", "stage", "request_id", "request_sha256", "prompt_sha256", "input_mode", "input_artifacts", "render", "route"],
+  "properties": {
+    "schema": {"const": "video-execution-profile/v1"},
+    "profile_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "stage": {"enum": ["coarse_generation", "fine_generation"]},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"},
+    "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "prompt_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_mode": {"enum": ["image_to_video", "video_to_video"]},
+    "input_artifacts": {
+      "type": "object",
+      "additionalProperties": {"$ref": "video-artifact-v1.json"},
+      "minProperties": 1,
+      "maxProperties": 1
+    },
+    "render": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fps", "frame_count", "width", "height"],
+      "properties": {
+        "fps": {"type": "integer", "minimum": 1, "maximum": 120},
+        "frame_count": {"type": "integer", "minimum": 1, "maximum": 100000},
+        "width": {"type": "integer", "minimum": 16, "maximum": 16384},
+        "height": {"type": "integer", "minimum": 16, "maximum": 16384}
+      }
+    },
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}
