@@ -5,13 +5,106 @@ documented local endpoints and never manages credentials or cloud billing.
 """
 from __future__ import annotations
 import json
+from urllib import parse as http_parse
 from urllib import request as http_request, error as http_error
 
 
 class ComfyUIAdapter:
-    def __init__(self, base_url: str, *, timeout: float = 10.0):
+    _OUTPUT_TYPES = frozenset({"output", "temp"})
+    _ANNOTATED_SUFFIXES = ("[output]", "[input]", "[temp]")
+    _WINDOWS_RESERVED_NAMES = frozenset({
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    })
+
+    def __init__(self, base_url: str, *, timeout: float = 10.0,
+                 max_response_bytes: int = 2 * 1024 * 1024,
+                 max_download_bytes: int = 512 * 1024 * 1024):
+        if not isinstance(base_url, str):
+            raise ValueError("ComfyUI base_url must be a string")
+        parsed = http_parse.urlsplit(base_url)
+        try:
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("ComfyUI base_url has an invalid port") from exc
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("ComfyUI base_url must be an absolute HTTP(S) URL")
+        if ("@" in parsed.netloc or parsed.username or parsed.password
+                or parsed.query or parsed.fragment
+                or "?" in base_url or "#" in base_url):
+            raise ValueError("ComfyUI base_url cannot contain credentials or query state")
+        if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
+                or timeout <= 0):
+            raise ValueError("timeout must be positive")
+        if (not isinstance(max_response_bytes, int) or isinstance(max_response_bytes, bool)
+                or not isinstance(max_download_bytes, int) or isinstance(max_download_bytes, bool)
+                or max_response_bytes < 1 or max_download_bytes < 1):
+            raise ValueError("response limits must be positive")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.max_response_bytes = max_response_bytes
+        self.max_download_bytes = max_download_bytes
+
+    @staticmethod
+    def _read_limited(response, limit: int) -> bytes:
+        declared = response.headers.get("Content-Length")
+        if declared is not None:
+            try:
+                declared_size = int(declared)
+                if declared_size < 0 or declared_size > limit:
+                    raise RuntimeError("comfy_response_too_large")
+            except ValueError:
+                raise RuntimeError("comfy_invalid_content_length")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = response.read(min(64 * 1024, limit - total + 1))
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > limit:
+                raise RuntimeError("comfy_response_too_large")
+            chunks.append(chunk)
+
+    @classmethod
+    def _is_windows_reserved_name(cls, value: str) -> bool:
+        """Handle Windows device aliases without using a version-specific API."""
+        stem = value.split(".", 1)[0].rstrip(" .").upper()
+        return stem in cls._WINDOWS_RESERVED_NAMES
+
+    @staticmethod
+    def _is_dot_component(value: str) -> bool:
+        """Account for Windows trimming trailing dots/spaces in path names."""
+        return value.rstrip(" .") in {"", ".", ".."}
+
+    @classmethod
+    def _validate_output_location(cls, filename: str, subfolder: str,
+                                  folder_type: str) -> None:
+        """Reject values that could escape ComfyUI's output namespace.
+
+        ComfyUI separates a filename from its optional relative subfolder.  We
+        preserve that distinction rather than accepting an arbitrary `/view`
+        query from a remote history response.
+        """
+        if not isinstance(filename, str) or not filename:
+            raise ValueError("ComfyUI output filename is required")
+        if not isinstance(subfolder, str) or not isinstance(folder_type, str):
+            raise ValueError("invalid ComfyUI output location")
+        for value in (filename, subfolder, folder_type):
+            if any(not char.isprintable() for char in value):
+                raise ValueError("invalid ComfyUI output location")
+        if ("/" in filename or "\\" in filename or ":" in filename
+                or filename.endswith(cls._ANNOTATED_SUFFIXES)
+                or cls._is_dot_component(filename)
+                or cls._is_windows_reserved_name(filename)):
+            raise ValueError("invalid ComfyUI output filename")
+        if ":" in subfolder or "\\" in subfolder or any(
+                cls._is_dot_component(part) or cls._is_windows_reserved_name(part)
+                for part in subfolder.split("/") if subfolder):
+            raise ValueError("invalid ComfyUI output subfolder")
+        if folder_type not in cls._OUTPUT_TYPES:
+            raise ValueError("invalid ComfyUI output type")
 
     def _call(self, method: str, path: str, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
@@ -19,7 +112,7 @@ class ComfyUIAdapter:
                                    headers={"Content-Type": "application/json"})
         try:
             with http_request.urlopen(req, timeout=self.timeout) as response:
-                body = response.read()
+                body = self._read_limited(response, self.max_response_bytes)
                 return json.loads(body) if body else {}
         except http_error.HTTPError as exc:
             raise RuntimeError(f"comfy_http_{exc.code}") from exc
@@ -35,33 +128,91 @@ class ComfyUIAdapter:
         return prompt_id
 
     def history(self, prompt_id: str) -> dict:
-        result = self._call("GET", f"/history/{prompt_id}")
+        if not isinstance(prompt_id, str) or not prompt_id.strip():
+            raise ValueError("prompt_id is required")
+        result = self._call("GET", f"/history/{http_parse.quote(prompt_id, safe='')}")
         return result.get(prompt_id, result) if isinstance(result, dict) else {}
 
     def cancel(self, prompt_id: str) -> None:
+        if not isinstance(prompt_id, str) or not prompt_id.strip():
+            raise ValueError("prompt_id is required")
         self._call("POST", "/interrupt", {"prompt_id": prompt_id})
 
     @staticmethod
     def output_reference(history: dict) -> tuple[str, int] | None:
         outputs = history.get("outputs", {}) if isinstance(history, dict) else {}
         for node in outputs.values() if isinstance(outputs, dict) else ():
-            for image in node.get("images", []) if isinstance(node, dict) else ():
-                filename, subfolder, folder_type = image.get("filename"), image.get("subfolder", ""), image.get("type", "output")
+            images = node.get("images", ()) if isinstance(node, dict) else ()
+            for image in images if isinstance(images, (list, tuple)) else ():
+                if not isinstance(image, dict):
+                    continue
+                filename = image.get("filename")
+                subfolder = image.get("subfolder", "")
+                folder_type = image.get("type", "output")
                 if isinstance(filename, str) and filename:
-                    return f"/view?filename={filename}&subfolder={subfolder}&type={folder_type}", 0
-            for video in node.get("gifs", []) if isinstance(node, dict) else ():
-                filename, subfolder, folder_type = video.get("filename"), video.get("subfolder", ""), video.get("type", "output")
+                    if not isinstance(subfolder, str) or not isinstance(folder_type, str):
+                        continue
+                    try:
+                        ComfyUIAdapter._validate_output_location(
+                            filename, subfolder, folder_type,
+                        )
+                    except ValueError:
+                        continue
+                    query = http_parse.urlencode({
+                        "filename": filename,
+                        "subfolder": subfolder,
+                        "type": folder_type,
+                    })
+                    return f"/view?{query}", 0
+            videos = node.get("gifs", ()) if isinstance(node, dict) else ()
+            for video in videos if isinstance(videos, (list, tuple)) else ():
+                if not isinstance(video, dict):
+                    continue
+                filename = video.get("filename")
+                subfolder = video.get("subfolder", "")
+                folder_type = video.get("type", "output")
                 if isinstance(filename, str) and filename:
-                    return f"/view?filename={filename}&subfolder={subfolder}&type={folder_type}", 0
+                    if not isinstance(subfolder, str) or not isinstance(folder_type, str):
+                        continue
+                    try:
+                        ComfyUIAdapter._validate_output_location(
+                            filename, subfolder, folder_type,
+                        )
+                    except ValueError:
+                        continue
+                    query = http_parse.urlencode({
+                        "filename": filename,
+                        "subfolder": subfolder,
+                        "type": folder_type,
+                    })
+                    return f"/view?{query}", 0
         return None
 
     def download(self, path: str) -> bytes:
-        if not path.startswith("/") or ".." in path:
+        if not isinstance(path, str):
             raise ValueError("invalid ComfyUI output path")
-        req = http_request.Request(self.base_url + path, method="GET")
+        parsed = http_parse.urlsplit(path)
+        if (not path.startswith("/") or parsed.scheme or parsed.netloc
+                or parsed.fragment or parsed.path != "/view"):
+            raise ValueError("invalid ComfyUI output path")
+        query = http_parse.parse_qs(parsed.query, keep_blank_values=True)
+        if (set(query) != {"filename", "subfolder", "type"}
+                or not all(key in query and len(query[key]) == 1
+                   for key in ("filename", "subfolder", "type"))):
+            raise ValueError("invalid ComfyUI output query")
+        filename, subfolder, folder_type = (
+            query["filename"][0], query["subfolder"][0], query["type"][0],
+        )
+        self._validate_output_location(filename, subfolder, folder_type)
+        canonical_query = http_parse.urlencode({
+            "filename": filename,
+            "subfolder": subfolder,
+            "type": folder_type,
+        })
+        req = http_request.Request(self.base_url + f"/view?{canonical_query}", method="GET")
         try:
             with http_request.urlopen(req, timeout=self.timeout) as response:
-                return response.read()
+                return self._read_limited(response, self.max_download_bytes)
         except http_error.HTTPError as exc:
             raise RuntimeError(f"comfy_http_{exc.code}") from exc
 

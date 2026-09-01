@@ -3,8 +3,13 @@
 适配层只传递 `provider-adapter-v1` intent，并将供应商状态/错误映射为稳定枚举。Python 端不持有凭据、不访问网络；Rust capability 负责真实 API、重试、取消、费用与 artifact。官方字段未在本仓库验证，因此未知状态和路由拒绝处理（fail-closed）。
 
 补充的 `ComfyUIAdapter` 是自托管 HTTP 连接器，不属于云供应商适配器：它只接受显式的
-`base_url`，调用 ComfyUI `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。下载路径拒绝
-目录穿越；输出仍必须交给 capability 的 artifact store。测试使用标准库 fake HTTP server。
+`base_url`，调用 ComfyUI `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`base_url` 必须是无
+凭据、query 或 fragment 的绝对 HTTP(S) URL；`/history` ID 和 `/view` 输出字段会编码。下载只接受
+由 `output_reference()` 生成的、含 `filename`、`subfolder` 和 `type` 三个字段的 `/view` 路径；文件名、
+相对子目录与 `output`/`temp` 类型均会按 ComfyUI 输出命名空间校验（包括目录注解和 Windows 设备别名），
+畸形 history 条目会被跳过，避免把适配器变成任意本地 HTTP 读取器。
+响应与下载均有可配置字节上限（默认 2 MiB / 512 MiB）。输出仍必须交给
+capability 的 artifact store。测试使用标准库 fake HTTP server。
 
 `DashScopeWanAdapter` 复用了 BugleCat `DashScopeMediaProvider` 的 Wan 契约（默认
 `wan2.1-t2v-turbo`、`/api/v1`、异步 header、`output.task_id` 和 `output.task_status`）。

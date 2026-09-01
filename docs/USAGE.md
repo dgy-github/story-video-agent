@@ -245,7 +245,7 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 
 ### ComfyUI
 
-`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
+`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL；输出下载只接受适配器生成的规范 `/view?filename=...&subfolder=...&type=...` 引用，且会拒绝路径穿越、ComfyUI `[input]`/`[output]`/`[temp]` 注解、控制字符、Windows 设备别名和非 `output`/`temp` 命名空间。响应/下载分别默认限制为 2 MiB / 512 MiB，可在构造器显式收紧。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
 
 ## 7. 失败、预算与恢复
 
