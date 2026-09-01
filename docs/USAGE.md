@@ -63,7 +63,7 @@ pipeline = workflow.build_pipeline(
 
 ### Artifact 驱动的本地模拟执行
 
-`run_simulated_artifact_pipeline()` 是普通模拟器的血缘增强版。它要求显式模拟 capability
+`run_simulated_artifact_pipeline()` 是普通模拟器的血缘增强版。新建或未完成的 run 要求显式模拟 capability
 `video-execution-profile/v1`；若 pipeline 带 scene/action controls，还需要
 `video-generation-control-plan/v1`。其输出是 `video-run/v1`，其中每一阶段都有
 `video-stage-receipt/v1`：输入/输出 artifact、父 receipt hash、generation profile hash 和质量
@@ -80,7 +80,8 @@ hash 和已有 receipt 前缀后继续未完成阶段；已写入的 artifact �
 取消入口是 `cancel_simulated_artifact_pipeline(pipeline, capability, run_id=..., runtime_capabilities=...)`：
 它只对 checkpoint 当前拥有的 request ID 设置 durable cancel intent；若 provider 任务已经成功、失败或
 取消，任务终态优先，成功的粗生成会先写入成功 receipt，再在下一阶段收口取消。已完成的 run 重复调用
-只返回原 manifest，不重复提交或计费。该 checkpoint 是 simulator 内部格式，不能
+会用所给 pipeline 校验已落盘 manifest 的 hash/lineage 绑定，无需当前 runtime capability，也不重复提交、
+计费、读取 artifact 或访问 provider。该 checkpoint 是 simulator 内部格式，不能
 直接交给 Rust/provider；真实云端取消仍由 trusted capability 决定，DashScope Python adapter 未验证取消
 endpoint 时会 fail-closed。
 
@@ -108,8 +109,10 @@ cancel_simulated_artifact_pipeline(pipeline, capability, run_id="run-1",
 本地预算预留。这个重放成立的前提是 `FakeProvider.create(request_id)` 的测试契约幂等；不能据此推断
 Wan、可灵或任意真实 provider 接受相同 request ID 时也具有 exactly-once 保证。
 
-`ArtifactStore` 和 simulator state 都写入同目录的唯一临时文件，在 flush/fsync 后才原子发布；因而普通
-进程中断不会把未完成字节暴露为 content-addressed digest target。对于同一台机器、同一 state file 且
+`ArtifactStore` 先将内容完整写入同目录唯一临时文件并 flush/fsync，再以原子且不可覆盖的 hard-link 发布
+content-addressed digest target；并发写入同一 digest 时会校验先发布者的字节。进程可能在发布后、清理
+临时硬链接前中断，留下指向同一完整内容的多余 `.tmp` 硬链接，但不会暴露未完成字节，重试仍可复用已发布 artifact。simulator state
+同样写入同目录唯一临时文件，在 flush/fsync 后原子替换。对于同一台机器、同一 state file 且
 遵循 simulator API 的并发写者，OS 文件锁与 snapshot fingerprint 在 create/cancel/poll 之前检测旧快照，
 并抛出 `ConcurrentStateUpdateError`，同时把该实例重新载入到当前 state。调用方应从当前 state 重试；
 它不是跨机器 lease、数据库事务或真实 provider 的幂等保证。
@@ -243,6 +246,10 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 适配器首轮立即查询，后续仍为 `PENDING`/`RUNNING` 时默认每 15 秒查询一次，最多执行
 `max_polls` 次；可通过构造器或 `from_environment()` 的 `poll_interval_seconds` 调整，必须是
 有限正数。这样不会在长任务期间忙轮询；测试可替换 `story_video_agent.dashscope.time.sleep`。
+`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL。为避免将 Bearer key 带到未授权
+的重定向目标，适配器拒绝 HTTP 重定向；每个成功或错误响应默认最多读取 2 MiB，可通过
+`max_response_bytes` 显式收紧。根 JSON、`output` 对象或 `results` 类型畸形时会 fail-closed。
+这只保护 adapter 的协议边界，不替代生产 Rust capability 的 secret、代理、预算或下载策略。
 推荐通过 `DashScopeWanAdapter.from_environment()` 读取环境变量，优先级为：
 `DASHSCOPE_WORKSPACE_KEY` → `NANOCODEX_DASHSCOPE_WORKSPACE_KEY` → `DASHSCOPE_API_KEY` → `NANOCODEX_VL_API_KEY`。日志、prompt、artifact 中不得出现 key。BugleCat 未证实取消 endpoint，所以 `cancel()` 明确抛出 `NotImplementedError`；不要把它包装成取消成功。
 

@@ -66,7 +66,7 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 任务状态轮询、下载校验、预算预留/结算、重试、取消、超时、状态文件恢复，以及确定性的裁剪、
 补段和拼接字节变换。模拟器用于验证编排和失败恢复，不代表真实视频编码、供应商 API 或 AI 质量模型。
 
-需要验证媒体血缘时可使用 `run_simulated_artifact_pipeline()`。它要求显式传入
+需要验证媒体血缘时可使用 `run_simulated_artifact_pipeline()`。新建或未完成的 run 要求显式传入
 `video-execution-profile/v1`（受控 pipeline 还需 `video-generation-control-plan/v1`），并生成
 `video-artifact/v1`、`video-execution-profile/v1`、`video-stage-receipt/v1`、
 `video-quality-evidence/v1` 和 `video-run/v1`。每个阶段的输入、输出、父回执和质量证据都绑定到
@@ -79,7 +79,8 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 `run_simulated_artifact_pipeline()` 可从最后一个已保存阶段继续；
 `cancel_simulated_artifact_pipeline(..., run_id=...)` 会先记录 durable cancel intent，再关闭当前
 阶段；若 provider 任务已经成功或失败，已落盘的任务终态优先（粗生成成功后才取消下一阶段）。
-已完成 run 的重复取消只返回原 manifest。checkpoint 只属于本地模拟器，不是 provider/Rust 生产契约，也不提供
+已完成 run 的重复读取或取消只校验其 manifest 与所给 pipeline 的 hash/lineage 绑定，不重新协商运行时
+capability，也不访问 artifact store 或 provider；重复取消只返回原 manifest。checkpoint 只属于本地模拟器，不是 provider/Rust 生产契约，也不提供
 云端任务的 exactly-once 保证；DashScope adapter 的云端 `cancel()` 仍保持 fail-closed。
 
 例如（仅使用 fake provider，不会产生云端请求）：
@@ -104,9 +105,11 @@ Rust 进程、远端 CI 或质量模型已经部署。
 模拟器的本地持久化采用了一个更明确的 side-effect 顺序：先将预算预留和
 `submission_intent` 写入 state，再调用 `FakeProvider.create()`；取消同样先写
 `cancel_intent`。如果模拟 provider 已接受 create 但响应丢失，恢复只会以同一
-`request_id` 重放其本地幂等 create，而不会再预留一笔预算。`ArtifactStore` 和 state
-snapshot 都先写同目录的唯一临时文件、flush/fsync，再原子发布，避免普通进程中断把半成品
-暴露为 digest target。对于同一台机器上遵循 simulator API 的并发写者，state fingerprint
+`request_id` 重放其本地幂等 create，而不会再预留一笔预算。`ArtifactStore` 先写同目录的唯一
+临时文件并 flush/fsync，再通过原子且不可覆盖的 hard-link 发布 digest target；同一 digest 的
+并发发布只保留先发布的完整文件并校验后者内容。进程可能在发布后、清理临时硬链接前中断，
+留下指向同一完整内容的多余 `.tmp` 硬链接，但不会把半成品暴露为 digest target；重试仍可复用已发布 artifact。
+state snapshot 仍先写同目录唯一临时文件、flush/fsync，再原子替换。对于同一台机器上遵循 simulator API 的并发写者，state fingerprint
 和 OS 文件锁会拒绝旧快照，并在触达 create/cancel/poll 前抛出
 `ConcurrentStateUpdateError`；调用方应从已刷新的 state 重试。它不是分布式 lease，也不证明
 第三方 provider、Rust capability 或云端 API 的 exactly-once 语义。
@@ -142,8 +145,9 @@ Rust v1：`prepare_rust_execution()` 会校验 hash 绑定的 companion plan，�
 `DashScopeWanAdapter` 已按 BugleCat 的 `ncx-provider` 实现对齐：默认模型为
 `wan2.1-t2v-turbo`，调用 `/services/aigc/video-generation/video-synthesis`，使用异步
 task polling 和 1–10 秒时长约束；轮询默认首请求立即发出，后续非终态查询间隔 15 秒，且仍受
-`max_polls` 上限约束。构造器只接受显式传入的 key；密钥不会写日志、prompt 或 artifact。
-测试使用本地 fake HTTP server，因此不会产生阿里云费用。BugleCat 当前只验证
+`max_polls` 上限约束。构造器只接受无凭据、无 query/fragment 的绝对 HTTP(S) 基础地址；带 Bearer
+key 的请求拒绝重定向、默认最多读取 2 MiB 响应，并对畸形 JSON/`output` fail-closed。密钥不会写
+日志、prompt 或 artifact。测试使用本地 fake HTTP server，因此不会产生阿里云费用。BugleCat 当前只验证
 提交与轮询契约，未验证任务取消 endpoint；因此 `cancel()` 明确抛出
 `NotImplementedError`，由 Rust capability 负责持久化取消状态，避免伪造云端取消成功。
 

@@ -8,9 +8,12 @@ class DashScopeEnvironmentTests(unittest.TestCase):
         with patch.dict(os.environ, {"DASHSCOPE_WORKSPACE_KEY": "workspace-secret",
                                      "DASHSCOPE_API_KEY": "api-secret",
                                      "NANOCODEX_VL_API_KEY": "legacy-secret"}):
-            adapter = DashScopeWanAdapter.from_environment(poll_interval_seconds=12.5)
+            adapter = DashScopeWanAdapter.from_environment(
+                poll_interval_seconds=12.5, max_response_bytes=1234,
+            )
             self.assertEqual(adapter._api_key, "workspace-secret")
             self.assertEqual(adapter.poll_interval_seconds, 12.5)
+            self.assertEqual(adapter.max_response_bytes, 1234)
 
     def test_legacy_environment_fallback_and_missing_key(self):
         with patch.dict(os.environ, {"DASHSCOPE_WORKSPACE_KEY": "", "DASHSCOPE_API_KEY": "api-secret",

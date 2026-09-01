@@ -22,8 +22,10 @@ cancel_intent -> provider cancel(request_id) -> cancelled
 ```
 
 `ArtifactStore` 使用内容寻址。目标 digest 文件只在同目录临时文件完整写入、flush/fsync
-后通过原子 rename 发布；已有 digest 若内容不同则拒绝覆盖。state snapshot 也使用唯一临时
-文件、flush/fsync、原子 rename、OS 文件锁和 snapshot fingerprint CAS。单机 simulator 的
+后通过原子且不可覆盖的 hard-link 发布；同一 digest 的并发发布由先成功建立链接者占据名称，
+后者校验已有字节，内容不同则 fail-closed。发布后清理临时硬链接；若进程恰在清理前中断，
+最多留下指向同一完整内容的多余 `.tmp` 硬链接，不会成为 digest target，重试可安全复用已发布 artifact。state
+snapshot 也使用唯一临时文件、flush/fsync、原子 rename、OS 文件锁和 snapshot fingerprint CAS。单机 simulator 的
 submit、poll、cancel 会在 provider side effect 与结果落盘之间保持同一写者围栏，因此旧实例
 不能覆盖新 task、预算或 checkpoint。
 

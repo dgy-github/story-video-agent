@@ -50,8 +50,7 @@ class ArtifactStore:
         digest = hashlib.sha256(content).hexdigest()
         target = self.root / digest
         if target.exists():
-            if target.read_bytes() != content:
-                raise RuntimeError("artifact digest collision")
+            self._verify_existing_target(target, content)
             return f"artifact://sha256/{digest}"
 
         descriptor, temporary_name = tempfile.mkstemp(
@@ -65,12 +64,18 @@ class ArtifactStore:
                 file.write(content)
                 file.flush()
                 os.fsync(file.fileno())
-            if target.exists():
-                if target.read_bytes() != content:
-                    raise RuntimeError("artifact digest collision")
+            try:
+                # ``os.replace`` would make a concurrently discovered digest
+                # collision silently overwrite the first artifact.  A hard
+                # link gives this content-addressed store a no-clobber atomic
+                # publication primitive: either this fully-fsynced temporary
+                # file gains the digest name, or an existing publisher wins.
+                # The temporary and target are deliberately in one directory,
+                # so the link is on the same filesystem.
+                os.link(temporary, target)
+            except FileExistsError:
+                self._verify_existing_target(target, content)
             else:
-                os.replace(temporary, target)
-                temporary = None
                 self._fsync_directory()
         finally:
             if temporary is not None:
@@ -79,6 +84,13 @@ class ArtifactStore:
                 except FileNotFoundError:
                     pass
         return f"artifact://sha256/{digest}"
+
+    @staticmethod
+    def _verify_existing_target(target: Path, content: bytes) -> None:
+        """Fail closed if a pre-existing digest name has different bytes."""
+
+        if target.read_bytes() != content:
+            raise RuntimeError("artifact digest collision")
 
     def _fsync_directory(self) -> None:
         """Persist the artifact directory entry where the platform allows it."""
@@ -1005,6 +1017,40 @@ def run_simulated_artifact_pipeline(
     except TypeError as exc:
         raise ValueError("runtime_capabilities must be an iterable of strings") from exc
 
+    # A terminal manifest is an immutable, self-validating record.  Reading it
+    # must not depend on a currently negotiated execution capability: that
+    # capability guarded the historical submit, while this path performs no
+    # provider, artifact-store, or checkpoint side effect.  Keep the supplied
+    # pipeline hash-bound and validate the full lineage before returning it.
+    if not isinstance(pipeline, dict):
+        raise ValueError("pipeline must be an object")
+    pipeline_sha256 = canonical_json_sha256(pipeline)
+
+    def result_for_run(
+        run: dict[str, Any], submitted: bool, *, controls_simulated: bool,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "state": run["state"], "run": run, "receipts": run["receipts"],
+            "submitted": submitted,
+        }
+        if controls_simulated:
+            result["control_enforcement"] = "simulated_contract_only"
+        return result
+
+    completed_record = capability.get_completed_video_run_record(run_id)
+    if completed_record is not None:
+        completed_run = completed_record["run"]
+        if completed_run["pipeline_sha256"] != pipeline_sha256:
+            raise ValueError("run_id is already bound to a different pipeline")
+        completed_run = validate_video_run(completed_run, pipeline=pipeline)
+        return result_for_run(
+            completed_run, completed_record["submitted"],
+            # v2 plans have validated companion controls at historical submit
+            # time.  Replaying a terminal manifest must retain that provenance
+            # marker without re-negotiating a live control-plan capability.
+            controls_simulated=pipeline.get("schema") == "video-generation-pipeline/v2",
+        )
+
     coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
         pipeline, capabilities,
     )
@@ -1033,28 +1079,10 @@ def run_simulated_artifact_pipeline(
     source_image = build_artifact_descriptor(
         coarse.get("image_artifact_ref"), source_image_mime_type,
     )
-    pipeline_sha256 = canonical_json_sha256(pipeline)
     controls_simulated = (
         coarse_preparation["control_plan"] is not None
         or (fine_preparation is not None and fine_preparation["control_plan"] is not None)
     )
-
-    def result_for_run(run: dict[str, Any], submitted: bool) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "state": run["state"], "run": run, "receipts": run["receipts"],
-            "submitted": submitted,
-        }
-        if controls_simulated:
-            result["control_enforcement"] = "simulated_contract_only"
-        return result
-
-    completed_record = capability.get_completed_video_run_record(run_id)
-    if completed_record is not None:
-        completed_run = completed_record["run"]
-        if completed_run["pipeline_sha256"] != pipeline_sha256:
-            raise ValueError("run_id is already bound to a different pipeline")
-        validate_video_run(completed_run, pipeline=pipeline)
-        return result_for_run(completed_run, completed_record["submitted"])
 
     expected_coarse_profile = build_video_execution_profile(
         coarse, stage="coarse_generation", profile_id=f"{run_id}_coarse",
@@ -1138,7 +1166,9 @@ def run_simulated_artifact_pipeline(
         stored = capability.complete_video_run(
             run, pipeline=pipeline, submitted=checkpoint["submitted"],
         )
-        return result_for_run(stored, checkpoint["submitted"])
+        return result_for_run(
+            stored, checkpoint["submitted"], controls_simulated=controls_simulated,
+        )
 
     def cancel_current_stage() -> dict[str, Any] | None:
         stage = checkpoint["next_stage"]

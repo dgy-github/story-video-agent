@@ -14,5 +14,10 @@ capability 的 artifact store。测试使用标准库 fake HTTP server。
 `DashScopeWanAdapter` 复用了 BugleCat `DashScopeMediaProvider` 的 Wan 契约（默认
 `wan2.1-t2v-turbo`、`/api/v1`、异步 header、`output.task_id` 和 `output.task_status`）。
 首轮轮询立即执行，非终态结果之间默认等待 15 秒，并保留 `max_polls` 上限；task ID 按单一路径
-段 URL 编码。真实 key、费用和生产取消语义仍由主项目 capability 管理；本项目只提供协议 adapter
-和 fake HTTP 证据。该间隔遵循 [DashScope 视频 API 的轮询建议](https://help.aliyun.com/zh/model-studio/developer-reference/text-to-video-api-reference)；它不等同于真实 API、费用或 artifact 存储验证。
+段 URL 编码。base URL 限制为无凭据、无 query/fragment 的绝对 HTTP(S) URL；adapter 拒绝
+重定向并限制每个成功/错误响应默认 2 MiB，防止将 Bearer key 带到重定向目标或无界缓冲响应。
+根 JSON、`output` 与 `results` 形状异常一律 fail-closed。真实 key、费用和生产取消语义仍由主项目
+capability 管理；本项目只提供协议 adapter 和 fake HTTP 证据。该间隔遵循
+[DashScope 视频 API 的轮询建议](https://help.aliyun.com/zh/model-studio/developer-reference/text-to-video-api-reference)；
+重定向收紧参考了成熟 HTTP 客户端会在跨源重定向时剥离认证头的边界（例如
+[Requests `rebuild_auth`](https://github.com/psf/requests/blob/5460f467b02e49471c0fd6cfc9ca0adab6351f98/src/requests/sessions.py)）；它不等同于真实 API、费用或 artifact 存储验证。

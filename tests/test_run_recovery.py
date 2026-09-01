@@ -336,7 +336,6 @@ class ArtifactRunRecoveryTests(unittest.TestCase):
         first = self.execute(capability, run_id="terminal_cancel")
         repeated = cancel_simulated_artifact_pipeline(
             self.pipeline, self.capability(), run_id="terminal_cancel",
-            runtime_capabilities=SIMULATED_PROFILE_CAPABILITY,
         )
         self.assertEqual(repeated["state"], "succeeded")
         self.assertEqual(repeated["run"], first["run"])
@@ -346,8 +345,84 @@ class ArtifactRunRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different pipeline"):
             cancel_simulated_artifact_pipeline(
                 changed_pipeline, self.capability(), run_id="terminal_cancel",
-                runtime_capabilities=SIMULATED_PROFILE_CAPABILITY,
             )
+
+    def test_completed_run_replays_without_current_runtime_capability(self):
+        first = self.execute(self.capability(), run_id="terminal_replay")
+
+        # The terminal manifest is self-validating and hash-bound to the
+        # supplied pipeline.  Its historical source need not be re-read while
+        # serving an idempotent replay.
+        (self.store.root / self.image_ref.rsplit("/", 1)[-1]).unlink()
+        replayed = run_simulated_artifact_pipeline(
+            self.pipeline, self.capability(), run_id="terminal_replay",
+        )
+
+        self.assertEqual(replayed["state"], "succeeded")
+        self.assertEqual(replayed["run"], first["run"])
+        self.assertTrue(replayed["submitted"])
+
+    def test_terminal_replay_rejects_a_different_pipeline_without_capability(self):
+        self.execute(self.capability(), run_id="terminal_pipeline_binding")
+        changed_pipeline = dict(self.pipeline)
+        changed_pipeline["project_id"] = "different-project"
+
+        with self.assertRaisesRegex(ValueError, "different pipeline"):
+            run_simulated_artifact_pipeline(
+                changed_pipeline, self.capability(),
+                run_id="terminal_pipeline_binding",
+            )
+
+    def test_active_run_stays_blocked_without_execution_profile_capability(self):
+        crashing = CrashAfterSubmitSimulator(
+            self.root / "state.json", self.store, FakeProvider(), price_fen=10,
+        )
+        with self.assertRaises(SimulatedProcessStop):
+            self.execute(crashing, run_id="active_without_capability")
+        checkpoint = crashing.get_run_checkpoint("active_without_capability")
+
+        recovered = self.capability()
+        blocked = run_simulated_artifact_pipeline(
+            self.pipeline, recovered, run_id="active_without_capability",
+        )
+
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertEqual(
+            blocked["reason"], "runtime_does_not_support_execution_profiles",
+        )
+        self.assertEqual(
+            blocked["required_capability"], "video-execution-profile/v1",
+        )
+        self.assertEqual(
+            recovered.get_run_checkpoint("active_without_capability"), checkpoint,
+        )
+        self.assertEqual(set(recovered.state["tasks"]), {self.coarse_id})
+
+    def test_completed_controlled_run_replays_without_current_capabilities(self):
+        from story_video_agent.rust_bridge import CONTROL_PLAN_CAPABILITY
+        from story_video_agent.scene_constraints import build_scene_control_bundle
+
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}],
+            ownership_events=[], interaction_events=[], occlusion_track=[],
+            previous_shot={}, current_shot={}, dialogue_events=[], face_events=[],
+        )
+        controlled_pipeline = VideoPromptWorkflow("controlled-recovery").build_pipeline_v2(
+            self.image_ref, ["scene:1"], {}, scene_control_bundle=scene,
+            quality=QUALITY,
+        )
+        first = run_simulated_artifact_pipeline(
+            controlled_pipeline, self.capability(), run_id="terminal_controlled",
+            runtime_capabilities=(
+                *SIMULATED_PROFILE_CAPABILITY, CONTROL_PLAN_CAPABILITY,
+            ),
+        )
+        replayed = run_simulated_artifact_pipeline(
+            controlled_pipeline, self.capability(), run_id="terminal_controlled",
+        )
+
+        self.assertEqual(replayed["run"], first["run"])
+        self.assertEqual(replayed["control_enforcement"], "simulated_contract_only")
 
     def test_active_runs_cannot_share_a_generation_request(self):
         crashing = CrashAfterSubmitSimulator(

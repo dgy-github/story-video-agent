@@ -101,12 +101,72 @@ class ExecutionTests(unittest.TestCase):
         content = b"atomic-video"
         digest = hashlib.sha256(content).hexdigest()
         target = self.root / "artifacts" / digest
-        with mock.patch("story_video_agent.execution.os.replace", side_effect=OSError("disk full")):
+        with mock.patch("story_video_agent.execution.os.link", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
                 self.store.put(content)
         self.assertFalse(target.exists())
         self.assertEqual(list((self.root / "artifacts").glob("*.tmp")), [])
         self.assertEqual(self.store.get(self.store.put(content)), content)
+
+    def test_artifact_store_concurrent_same_content_publication_is_idempotent(self):
+        content = b"concurrent-video"
+        digest = hashlib.sha256(content).hexdigest()
+        target = self.root / "artifacts" / digest
+        first_target_check = threading.Barrier(2)
+        both_target_checks_complete = threading.Barrier(2)
+        original_exists = Path.exists
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def synchronize_initial_target_check(path: Path) -> bool:
+            if path == target:
+                first_target_check.wait(timeout=5)
+                exists = original_exists(path)
+                both_target_checks_complete.wait(timeout=5)
+                return exists
+            return original_exists(path)
+
+        def publish() -> None:
+            try:
+                results.append(ArtifactStore(self.root / "artifacts").put(content))
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        with mock.patch.object(Path, "exists", synchronize_initial_target_check):
+            workers = [threading.Thread(target=publish) for _ in range(2)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=5)
+
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [f"artifact://sha256/{digest}"] * 2)
+        self.assertEqual(target.read_bytes(), content)
+        self.assertEqual(list((self.root / "artifacts").glob("*.tmp")), [])
+
+    def test_artifact_store_rejects_concurrent_digest_collision_without_clobbering_winner(self):
+        digest = "a" * 64
+        target = self.root / "artifacts" / digest
+
+        class FixedDigest:
+            def hexdigest(self) -> str:
+                return digest
+
+        def fixed_sha256(_: bytes) -> FixedDigest:
+            return FixedDigest()
+
+        def concurrent_winner(_: Path, __: Path) -> None:
+            target.write_bytes(b"first-writer")
+            raise FileExistsError()
+
+        with mock.patch("story_video_agent.execution.hashlib.sha256", side_effect=fixed_sha256):
+            with mock.patch("story_video_agent.execution.os.link", side_effect=concurrent_winner):
+                with self.assertRaisesRegex(RuntimeError, "artifact digest collision"):
+                    self.store.put(b"second-writer")
+
+        self.assertEqual(target.read_bytes(), b"first-writer")
+        self.assertEqual(list((self.root / "artifacts").glob("*.tmp")), [])
 
     def test_artifact_store_rejects_a_preexisting_corrupt_digest_file(self):
         content = b"expected-video"
