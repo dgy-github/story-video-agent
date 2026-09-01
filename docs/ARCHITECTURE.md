@@ -29,6 +29,16 @@ snapshot 也使用唯一临时文件、flush/fsync、原子 rename、OS 文件�
 submit、poll、cancel 会在 provider side effect 与结果落盘之间保持同一写者围栏，因此旧实例
 不能覆盖新 task、预算或 checkpoint。
 
+### 本地 FFmpeg 工作目录
+
+`FFmpegMediaProcessor` 不与 simulator state 混用，但同样避免以固定文件名表达“当前输出”。每个 encode
+使用唯一隐藏 `.ffmpeg-*.mp4`，只有 FFmpeg 成功退出才重命名为返回路径；每次 concat 和 artifact source
+副本也使用唯一临时文件，并在 finally 中清理。这样同一 `work_dir` 的并行裁剪、补段和拼接不会覆盖彼此
+的输出或清单。命令以 `-nostdin` 和有限 `timeout_seconds` 执行，异常不会返回未完成输出。
+
+这只隔离本地文件与子进程，不改变 FFmpeg concat demuxer 的限制：它要求兼容 stream，stream-copy 裁剪
+可能对齐到关键帧。输入文件、媒体执行资源限制和最终 artifact 发布仍须由生产 Rust capability 另行控制。
+
 ### 恢复语义
 
 - `submission_state: pending` 表示 intent 已持久化但 provider create 的结果未知；恢复只重放同一

@@ -133,8 +133,9 @@ camera tracks，并固定线性位置、最近邻可见性和 relative-progress 
 输入图片），服务器端 checkpoint 名称需由部署配置替换；模板不会假定 Wan/LTX 自定义节点已安装。
 
 安装测试依赖后，`FFmpegMediaProcessor` 会使用 `imageio-ffmpeg` 携带的 FFmpeg 二进制真实生成
-合成 MP4，并执行裁剪、补段和 concat；测试只验证容器与 artifact 完整性，不把合成色块视频当作
-AI 生成结果。
+合成 MP4，并执行裁剪、补段和 concat。每次 encode、源副本和 concat 清单使用唯一临时路径，成功后才
+发布输出；命令禁用 stdin、受可配置本地超时约束，并拒绝控制字符路径。测试只验证容器、并发路径隔离与
+artifact 完整性，不把合成色块视频当作 AI 生成结果。
 
 `rust_bridge.append_generation_request()` 只接受锁定 Rust `video-generation-request/v1` 的严格
 字段，并生成主项目 `media-project-capability-v1` envelope；`normalize_gateway_task_status()`

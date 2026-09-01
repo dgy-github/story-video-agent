@@ -10,7 +10,7 @@
 | Wan DashScope HTTP adapter | 已实现协议调用 | 本地 fake HTTP 测试 | 真实账号、费用、线上下载 |
 | DashScope 任务取消 | fail-closed | 未验证 endpoint | 官方取消语义 |
 | ComfyUI HTTP adapter | 已实现 | 本地 fake HTTP 测试 | GPU 节点和模型工作流部署 |
-| FFmpeg 裁剪/补段/拼接 | 已实现本地媒体处理 | 携带 FFmpeg 的真实 MP4 测试 | AI 生成素材质量 |
+| FFmpeg 裁剪/补段/拼接 | 已实现本地媒体处理 | 携带 FFmpeg 的真实 MP4、并发路径隔离测试 | AI 生成素材质量 |
 | artifact 血缘、预算、重试、恢复 | 已实现模拟 trusted capability 与 append-only receipt | 端到端模拟/篡改拒绝测试 | 主项目 Rust 生产进程 |
 | 动作单元、骨架与 motion track | 已实现确定性参考模型和 source-bound 轨迹契约 | bundle/schema/轨迹测试 | 真实姿态模型推理 |
 | 观测 → 场景约束 | 已实现 v2 证据门禁解释器 | 观测转换与缺证据拒绝测试 | MediaPipe、YOLO、ByteTrack 等真实模型输出 |
@@ -84,6 +84,19 @@ hash 和已有 receipt 前缀后继续未完成阶段；已写入的 artifact �
 计费、读取 artifact 或访问 provider。该 checkpoint 是 simulator 内部格式，不能
 直接交给 Rust/provider；真实云端取消仍由 trusted capability 决定，DashScope Python adapter 未验证取消
 endpoint 时会 fail-closed。
+
+### 本地 FFmpeg 媒体处理边界
+
+`FFmpegMediaProcessor` 是本地测试/工具层，不接受网络 URL，也不触发 provider。每次编码先写入唯一隐藏
+临时输出，FFmpeg 成功返回后才以新文件名发布；concat 使用唯一 `ffconcat` 清单，source artifact 也使用
+唯一临时副本，因而同一个 `work_dir` 的并发调用不会因固定 `out_N.mp4`、`source.mp4` 或 `concat.txt`
+互相覆盖。命令追加 `-nostdin`，默认 60 秒超时（可用 `timeout_seconds` 收紧）；失败或超时会删除本次
+隐藏临时输出。输入只接受有限时间、受限的合成色彩/尺寸、存在的本地文件和无控制字符 concat 路径。
+
+concat 仍使用 FFmpeg 的 stream-copy 语义：输入文件必须具有兼容的 stream/codec/time-base，裁剪也可能受
+关键帧限制；不兼容媒体会以本地 FFmpeg 错误失败，而不会伪造成功。相关 quoting 与 concat 约束参见
+[FFmpeg concat demuxer 文档](https://ffmpeg.org/ffmpeg-formats.html#concat)。这不是 GPU、AI 视频质量、云端
+artifact store 或生产 Rust media capability 的验证。
 
 最小调用形态（不会访问网络）：
 
