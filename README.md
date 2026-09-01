@@ -31,6 +31,9 @@ Rust trusted media capability 执行。
 
 ## 安装与请求示例
 
+完整的 API 用法、观测 payload 示例、动作单元、失败恢复和真实/模拟边界见
+[`docs/USAGE.md`](docs/USAGE.md)。
+
 ```powershell
 python -m pip install --editable ".[test]"
 ```

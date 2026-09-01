@@ -1,0 +1,194 @@
+# Story Video Agent 使用与交接说明
+
+本文档以当前 `main` 分支代码为准。项目是一个 provider-neutral 的视频翻译编排层：它生成可审计的请求、动作约束和场景约束，媒体执行由外部 provider 或主项目 Rust capability 负责。
+
+## 1. 能力边界
+
+| 能力 | 当前实现 | 当前证据 | 尚未证明 |
+| --- | --- | --- | --- |
+| 粗到精编排 | 已实现 | 本地单元/集成测试 | 线上长任务运行 |
+| Wan DashScope HTTP adapter | 已实现协议调用 | 本地 fake HTTP 测试 | 真实账号、费用、线上下载 |
+| DashScope 任务取消 | fail-closed | 未验证 endpoint | 官方取消语义 |
+| ComfyUI HTTP adapter | 已实现 | 本地 fake HTTP 测试 | GPU 节点和模型工作流部署 |
+| FFmpeg 裁剪/补段/拼接 | 已实现本地媒体处理 | 携带 FFmpeg 的真实 MP4 测试 | AI 生成素材质量 |
+| artifact 存储、预算、重试、恢复 | 已实现模拟 trusted capability | 端到端模拟测试 | 主项目 Rust 生产进程 |
+| 动作单元与骨架轨迹 | 已实现确定性参考模型 | bundle/schema/轨迹测试 | 真实姿态模型推理 |
+| 观测 → 场景约束 | 已实现规则解释器 | 观测转换测试 | MediaPipe、YOLO、ByteTrack 等真实模型输出 |
+| 视觉质量模型 | 只有指标门禁 | fail-closed 测试 | 真实质量检测模型 |
+| GitHub Actions | workflow 已提交并推送 | 本地配置检查；最新远端运行未全绿 | GitHub 远端运行结果 |
+
+本仓库未部署 GPU 服务，也未在仓库内保存密钥。提交、推送和远端 CI 的当前状态必须以 `git` 与 GitHub Actions 的实际记录为准，不能由本文档推断。
+
+## 2. 安装与验证
+
+```powershell
+python -m pip install --editable ".[test]"
+python -m unittest discover -s tests -p "test_*.py"
+python -m compileall -q story_video_agent tests
+python -c "import json,pathlib,jsonschema; [jsonschema.Draft202012Validator.check_schema(json.loads(p.read_text(encoding='utf-8'))) for p in pathlib.Path('contracts').rglob('*.json')]"
+git diff --check
+```
+
+测试不需要真实 API key，不会产生云端费用。当前本地测试覆盖 66 个用例；若测试数量变化，应以命令输出和对应 handoff 为准。
+
+## 3. 最小视频编排
+
+```python
+from story_video_agent import VideoPromptWorkflow
+
+workflow = VideoPromptWorkflow("episode-01")
+pipeline = workflow.build_pipeline(
+    "artifact://sha256/" + "a" * 64,
+    ["story-package/episodes/1/scenes/2"],
+    {"framing": "中景", "motion": "缓慢推近", "action": "角色推门进入"},
+    quality={
+        "story_alignment": 0.9,
+        "identity_consistency": 0.9,
+        "motion_quality": 0.9,
+        "continuity": 0.9,
+        "artifact_free": 0.9,
+    },
+)
+```
+
+`pipeline["stages"]` 固定包含：
+
+1. `coarse_generation`：默认路由 `aliyun/wan` / `wan`。
+2. `crop`：限制在粗片段时长内的裁剪区间。
+3. `supplement`：补段意图，不是已经生成的媒体。
+4. `quality_assessment`：所有质量指标都达到阈值才允许精生成。
+
+达标时 `pipeline["fine_request"]` 才非空，默认路由为 `kling/kling-video`。返回值是 intent，不是视频文件；必须交给可信 Rust capability 或显式 adapter 执行。
+
+## 4. 观测结果接入场景约束
+
+`observations_to_scene_bundle()` 不运行模型，只解释模型已经产生的 provider-neutral payload：
+
+```python
+from story_video_agent import VideoPromptWorkflow
+
+def payload(kind, source, data):
+    return {
+        "schema": f"{kind}-observation/v1",
+        "source": source,
+        "confidence": 0.9,
+        "data": data,
+    }
+
+observations = {
+    "pose": payload("pose", "mediapipe", [
+        {"time_seconds": 0, "joints": {"hip_l": [0, 0], "hip_r": [0.2, 0]}},
+        {"time_seconds": 1, "joints": {"hip_l": [0.3, 0], "hip_r": [0.5, 0]}},
+    ]),
+    "objects": payload("object", "yolo", []),
+    "occlusion": payload("occlusion", "bytetrack", []),
+    "face": payload("face", "insightface", []),
+    "asr": payload("asr", "whisper", []),
+}
+
+pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
+    "artifact://sha256/" + "a" * 64,
+    ["scene:1"],
+    {"motion": "固定镜头", "facing_direction": "right"},
+    previous_shot={"facing_direction": "right"},
+    observations=observations,
+    quality={
+        "story_alignment": 0.9, "identity_consistency": 0.9,
+        "motion_quality": 0.9, "continuity": 0.9, "artifact_free": 0.9,
+    },
+)
+```
+
+解释规则：
+
+- pose 必须带 `0..5` 秒内严格递增的 `time_seconds`，并能从 `hip_l`/`hip_r`、`hip`、`pelvis`、`shoulder_l` 或 `head` 推导人物根轨迹；逐帧 `camera` 可选，缺省为零轨迹。
+- object 观测可在条目中携带 `event`/`actor`，或使用 `events` 数组生成接触、抓握、转移、释放状态机。
+- occlusion、face、ASR 数据直接进入对应约束校验；ASR 区间必须递增且不超过 5 秒。
+- 非法来源、缺根关节、倒序时间、非有限坐标或不完整 payload 会拒绝构建，不会降级成“看起来可用”的请求。
+
+生成结果中的 `scene_control_bundle` 会同时放在粗、精请求中，并携带各观测来源、置信度和样本数。
+
+## 5. 五秒动作单元
+
+当前内置动作：`turn_and_leave_v1`、`walk_three_steps_stop_v1`、`sit_down_v1`、`pick_up_object_v1`、`hand_over_object_v1`。
+
+```python
+from story_video_agent import (
+    VideoPromptWorkflow, classic_action_unit, generate_action_bundle,
+)
+
+unit = classic_action_unit("turn_and_leave_v1")
+action_bundle = generate_action_bundle(unit, sample_fps=4)
+
+pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
+    "artifact://sha256/" + "a" * 64, ["scene:1"], {},
+    action_unit=unit,
+    action_control_bundle=action_bundle,
+    action_metrics={
+        "pose_trajectory": 0.9, "timing": 0.9, "spatial_path": 0.9,
+        "contact": 0.9, "semantics": 0.9, "camera": 0.9,
+    },
+    quality={
+        "story_alignment": 0.9, "identity_consistency": 0.9,
+        "motion_quality": 0.9, "continuity": 0.9, "artifact_free": 0.9,
+    },
+)
+```
+
+如果只传入内置 `action_unit`，工作流会自动生成确定性 `action_control_bundle`；动作指标缺失或低于阈值、镜像方向、缺阶段、接触断裂等硬失败都会阻止精生成，并记录 `action_translation` 返工阶段。
+
+## 6. Provider 与密钥边界
+
+### DashScope Wan
+
+`DashScopeWanAdapter` 对齐 BugleCat 的 Wan 契约：
+
+- 基础地址：`https://dashscope.aliyuncs.com/api/v1`
+- 模型：`wan2.1-t2v-turbo`
+- 提交：`POST /services/aigc/video-generation/video-synthesis`
+- 异步头：`X-DashScope-Async: enable`
+- 轮询：`GET /tasks/{task_id}`
+
+推荐通过 `DashScopeWanAdapter.from_environment()` 读取环境变量，优先级为：
+`DASHSCOPE_WORKSPACE_KEY` → `NANOCODEX_DASHSCOPE_WORKSPACE_KEY` → `DASHSCOPE_API_KEY` → `NANOCODEX_VL_API_KEY`。日志、prompt、artifact 中不得出现 key。BugleCat 未证实取消 endpoint，所以 `cancel()` 明确抛出 `NotImplementedError`；不要把它包装成取消成功。
+
+### ComfyUI
+
+`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
+
+## 7. 失败、预算与恢复
+
+主项目的 Rust capability 负责真实网络、预算、artifact、重试、取消、超时和恢复。本仓库的 `TrustedCapabilitySimulator` 仅用于本地验证这些状态转换：
+
+- 提交按 `request_id` 幂等，先预留预算，成功后结算。
+- transient error 在 `max_retries` 内重试；耗尽则释放预留金额。
+- 取消和超时是终态，重复调用保持幂等。
+- 成功下载必须通过 base64 解码和 SHA-256 artifact 完整性校验。
+- 进程重启后从状态文件恢复未完成任务。
+
+模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
+
+## 8. 契约索引
+
+所有公开契约位于 `contracts/media-agent/`：
+
+- `video-generation-request-v1.json`：单次生成 intent。
+- `video-generation-pipeline-v1.json`：粗→裁剪→补段→质检→精的计划。
+- `action-unit-v1.json` / `action-control-bundle-v1.json`：五秒动作与轨迹。
+- `scene-control-bundle-v1.json`：相机/人物、所有权、双人因果、遮挡身份、连续性、面部和对白。
+- `observation-v1.json`：模型观测的统一外壳。
+- `provider-*.json`、`media-gateway-*.json`：provider 和 Rust gateway 边界。
+
+契约版本遵循 SemVer 规则：破坏性字段变更必须发布新的主版本标识。
+
+## 9. 交付前检查
+
+交付或部署前必须分别确认：
+
+1. 代码是否已提交、远端是否存在目标 commit。
+2. 本地测试、schema、编译检查是否有新输出证据。
+3. GitHub Actions 是否有远端 run URL 且矩阵全绿。
+4. Rust capability 是否在目标环境启用价格目录、secret provider、artifact store 和取消/恢复策略。
+5. GPU/模型节点、真实视觉质量模型和受保护素材是否在目标环境单独验收。
+
+未满足的项目只能标记为“待确认”，不能从本地模拟测试推断为线上完成。
