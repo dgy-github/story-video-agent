@@ -24,10 +24,32 @@ class _Handler(BaseHTTPRequestHandler):
         pass
     def do_POST(self):
         size = int(self.headers.get("Content-Length", 0)); self.server.last = json.loads(self.rfile.read(size) or b"{}")
+        if self.path == "/redirect" or self.path.startswith("/view?filename=redirect.mp4&"):
+            self.send_response(302); self.send_header("Location", "/redirected"); self.end_headers(); return
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
         self.wfile.write(json.dumps({"prompt_id": "p-1"} if self.path == "/prompt" else {}).encode())
     def do_GET(self):
         self.server.last_path = self.path
+        if self.path == "/redirect" or self.path.startswith("/view?filename=redirect.mp4&"):
+            self.send_response(302); self.send_header("Location", "/redirected"); self.end_headers(); return
+        if self.path == "/redirected":
+            self.server.redirect_requests += 1
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(b"{}"); return
+        if self.path == "/invalid-json":
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(b"not-json"); return
+        if self.path == "/non-object":
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(b"[]"); return
+        if self.path == "/error-large":
+            body = b"1234"
+            self.send_response(500); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body); return
+        if self.path == "/error-invalid-length":
+            body = b"{}"
+            self.send_response(500); self.send_header("Content-Length", "not-a-number"); self.end_headers()
+            self.wfile.write(body); return
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
         if self.path == "/history/p-1":
             body = {"p-1": {"status": {"completed": True}, "outputs": {"9": {"gifs": [{"filename": "x.mp4", "subfolder": "", "type": "output"}]}}}}
@@ -41,6 +63,7 @@ class HttpAdapterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), _Handler); cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True); cls.thread.start()
+        cls.server.redirect_requests = 0
         cls.adapter = ComfyUIAdapter(f"http://127.0.0.1:{cls.server.server_port}")
     @classmethod
     def tearDownClass(cls):
@@ -109,6 +132,57 @@ class HttpAdapterTests(unittest.TestCase):
             "images": None, "gifs": "not-a-list",
         }}}))
 
+    def test_output_reference_prefers_video_across_nodes(self):
+        history = {"outputs": {
+            # A preview image may be emitted before the final node.
+            "preview": {"images": [{"filename": "preview.png", "subfolder": "", "type": "output"}]},
+            "final": {"images": [{"filename": "final.MP4", "subfolder": "", "type": "output"}]},
+        }}
+        self.assertEqual(
+            ComfyUIAdapter.output_reference(history),
+            ("/view?filename=final.MP4&subfolder=&type=output", 0),
+        )
+
+    def test_output_reference_supports_legacy_and_current_video_shapes(self):
+        # Legacy custom nodes use `gifs`/`videos`; current ComfyUI's
+        # PreviewVideo serializes as `images` plus animated=[true].
+        for field, item in (
+            ("gifs", {"filename": "legacy.mp4", "subfolder": "", "type": "output"}),
+            ("videos", {"filename": "custom.webm", "subfolder": "", "type": "output"}),
+        ):
+            with self.subTest(field=field):
+                history = {"outputs": {
+                    "preview": {"images": [{"filename": "preview.png", "subfolder": "", "type": "output"}]},
+                    "final": {
+                        "images": [{"filename": "node-preview.png", "subfolder": "", "type": "output"}],
+                        field: [item],
+                    },
+                }}
+                reference = ComfyUIAdapter.output_reference(history)
+                self.assertIsNotNone(reference)
+                self.assertIn(item["filename"], reference[0])
+
+        animated = {"outputs": {
+            "preview": {"images": [{"filename": "preview.png", "subfolder": "", "type": "output"}]},
+            "final": {
+                "images": [{"filename": "animated.webp", "subfolder": "", "type": "output"}],
+                "animated": [True],
+            },
+        }}
+        self.assertIn("animated.webp", ComfyUIAdapter.output_reference(animated)[0])
+
+    def test_output_reference_falls_back_to_still_image_after_invalid_video(self):
+        history = {"outputs": {
+            "final": {
+                "gifs": [{"filename": "../escape.mp4", "subfolder": "", "type": "output"}],
+                "images": [{"filename": "safe.png", "subfolder": "", "type": "output"}],
+            },
+        }}
+        self.assertEqual(
+            ComfyUIAdapter.output_reference(history),
+            ("/view?filename=safe.png&subfolder=&type=output", 0),
+        )
+
     def test_history_encodes_prompt_id_path_segment(self):
         self.assertEqual(self.adapter.history("p/1?retry%20"), {})
         self.assertEqual(self.server.last_path, "/history/p%2F1%3Fretry%2520")
@@ -155,6 +229,36 @@ class HttpAdapterTests(unittest.TestCase):
             limited.history("p-1")
         with self.assertRaisesRegex(RuntimeError, "comfy_response_too_large"):
             limited.download("/view?filename=x.mp4&subfolder=&type=output")
+
+    def test_http_requests_reject_redirects_without_following_them(self):
+        self.server.redirect_requests = 0
+        with self.assertRaisesRegex(RuntimeError, "comfy_http_302"):
+            self.adapter._call("POST", "/redirect", {})
+        self.assertEqual(self.server.redirect_requests, 0)
+        with self.assertRaisesRegex(RuntimeError, "comfy_http_302"):
+            self.adapter.download("/view?filename=redirect.mp4&subfolder=&type=output")
+        self.assertEqual(self.server.redirect_requests, 0)
+
+    def test_control_plane_responses_fail_closed_and_bound_error_bodies(self):
+        with self.assertRaisesRegex(RuntimeError, "comfy_invalid_json_response"):
+            self.adapter._call("GET", "/invalid-json")
+        with self.assertRaisesRegex(RuntimeError, "comfy_response_must_be_object"):
+            self.adapter._call("GET", "/non-object")
+        limited = ComfyUIAdapter(
+            f"http://127.0.0.1:{self.server.server_port}", max_response_bytes=3,
+        )
+        with self.assertRaisesRegex(RuntimeError, "comfy_response_too_large"):
+            limited._call("GET", "/error-large")
+        with self.assertRaisesRegex(RuntimeError, "comfy_invalid_content_length"):
+            self.adapter._call("GET", "/error-invalid-length")
+
+    def test_rejects_non_finite_timeout_and_malformed_base_url(self):
+        for timeout in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                ComfyUIAdapter("http://127.0.0.1", timeout=timeout)
+        for base_url in ("http://[", "http://127.0.0.1 /", "http://127.0.0.1\t/"):
+            with self.subTest(base_url=base_url), self.assertRaises(ValueError):
+                ComfyUIAdapter(base_url)
 
     def test_run_to_content_addressed_artifact(self):
         with tempfile.TemporaryDirectory() as root:

@@ -5,13 +5,27 @@ documented local endpoints and never manages credentials or cloud billing.
 """
 from __future__ import annotations
 import json
+import math
 from urllib import parse as http_parse
 from urllib import request as http_request, error as http_error
+
+
+class _NoRedirect(http_request.HTTPRedirectHandler):
+    """Keep self-hosted adapter traffic scoped to the configured endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class ComfyUIAdapter:
     _OUTPUT_TYPES = frozenset({"output", "temp"})
     _ANNOTATED_SUFFIXES = ("[output]", "[input]", "[temp]")
+    # These are unambiguous video containers when an extension is all a custom
+    # node exposes in its history UI payload.  Animated WebP/APNG remain image
+    # candidates unless ComfyUI marks their containing node as animated.
+    _VIDEO_FILENAME_SUFFIXES = (
+        ".3gp", ".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm",
+    )
     _WINDOWS_RESERVED_NAMES = frozenset({
         "CON", "PRN", "AUX", "NUL",
         *(f"COM{number}" for number in range(1, 10)),
@@ -23,7 +37,12 @@ class ComfyUIAdapter:
                  max_download_bytes: int = 512 * 1024 * 1024):
         if not isinstance(base_url, str):
             raise ValueError("ComfyUI base_url must be a string")
-        parsed = http_parse.urlsplit(base_url)
+        if any(char.isspace() or not char.isprintable() for char in base_url):
+            raise ValueError("ComfyUI base_url cannot contain whitespace or control characters")
+        try:
+            parsed = http_parse.urlsplit(base_url)
+        except ValueError as exc:
+            raise ValueError("ComfyUI base_url is invalid") from exc
         try:
             parsed.port
         except ValueError as exc:
@@ -35,16 +54,20 @@ class ComfyUIAdapter:
                 or "?" in base_url or "#" in base_url):
             raise ValueError("ComfyUI base_url cannot contain credentials or query state")
         if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
-                or timeout <= 0):
-            raise ValueError("timeout must be positive")
+                or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a finite positive number")
         if (not isinstance(max_response_bytes, int) or isinstance(max_response_bytes, bool)
                 or not isinstance(max_download_bytes, int) or isinstance(max_download_bytes, bool)
                 or max_response_bytes < 1 or max_download_bytes < 1):
             raise ValueError("response limits must be positive")
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+        self.timeout = float(timeout)
         self.max_response_bytes = max_response_bytes
         self.max_download_bytes = max_download_bytes
+        # urllib follows redirects by default.  This adapter intentionally
+        # fails closed instead of allowing a workflow/history result to route
+        # a request away from the explicit ComfyUI deployment.
+        self._opener = http_request.build_opener(_NoRedirect())
 
     @staticmethod
     def _read_limited(response, limit: int) -> bytes:
@@ -66,6 +89,25 @@ class ComfyUIAdapter:
             if total > limit:
                 raise RuntimeError("comfy_response_too_large")
             chunks.append(chunk)
+
+    def _decode_response(self, response) -> dict:
+        body = self._read_limited(response, self.max_response_bytes)
+        if not body:
+            return {}
+        try:
+            result = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("comfy_invalid_json_response") from exc
+        if not isinstance(result, dict):
+            raise RuntimeError("comfy_response_must_be_object")
+        return result
+
+    def _raise_http_error(self, exc: http_error.HTTPError) -> None:
+        """Bound an error body without reflecting untrusted server details."""
+        # Successful video bytes may be large, but ComfyUI error documents are
+        # control-plane data and must always fit the small response limit.
+        self._read_limited(exc, self.max_response_bytes)
+        raise RuntimeError(f"comfy_http_{exc.code}") from exc
 
     @classmethod
     def _is_windows_reserved_name(cls, value: str) -> bool:
@@ -111,11 +153,10 @@ class ComfyUIAdapter:
         req = http_request.Request(self.base_url + path, data=data, method=method,
                                    headers={"Content-Type": "application/json"})
         try:
-            with http_request.urlopen(req, timeout=self.timeout) as response:
-                body = self._read_limited(response, self.max_response_bytes)
-                return json.loads(body) if body else {}
+            with self._opener.open(req, timeout=self.timeout) as response:
+                return self._decode_response(response)
         except http_error.HTTPError as exc:
-            raise RuntimeError(f"comfy_http_{exc.code}") from exc
+            self._raise_http_error(exc)
 
     def submit(self, workflow: dict, *, client_id: str | None = None) -> str:
         payload = {"prompt": workflow}
@@ -138,55 +179,82 @@ class ComfyUIAdapter:
             raise ValueError("prompt_id is required")
         self._call("POST", "/interrupt", {"prompt_id": prompt_id})
 
+    @classmethod
+    def _output_item_reference(cls, item) -> str | None:
+        """Build a constrained /view reference from one history UI item."""
+        if not isinstance(item, dict):
+            return None
+        filename = item.get("filename")
+        subfolder = item.get("subfolder", "")
+        folder_type = item.get("type", "output")
+        if (not isinstance(filename, str) or not filename
+                or not isinstance(subfolder, str) or not isinstance(folder_type, str)):
+            return None
+        try:
+            cls._validate_output_location(filename, subfolder, folder_type)
+        except ValueError:
+            return None
+        query = http_parse.urlencode({
+            "filename": filename,
+            "subfolder": subfolder,
+            "type": folder_type,
+        })
+        return f"/view?{query}"
+
     @staticmethod
-    def output_reference(history: dict) -> tuple[str, int] | None:
-        outputs = history.get("outputs", {}) if isinstance(history, dict) else {}
-        for node in outputs.values() if isinstance(outputs, dict) else ():
-            images = node.get("images", ()) if isinstance(node, dict) else ()
-            for image in images if isinstance(images, (list, tuple)) else ():
-                if not isinstance(image, dict):
+    def _is_animated_output(node: dict) -> bool:
+        """Accept ComfyUI's JSON form of its ``animated`` UI marker only."""
+        animated = node.get("animated")
+        return animated is True or (
+            isinstance(animated, (list, tuple)) and any(value is True for value in animated)
+        )
+
+    @classmethod
+    def _is_video_image(cls, node: dict, item) -> bool:
+        if cls._is_animated_output(node):
+            return True
+        filename = item.get("filename") if isinstance(item, dict) else None
+        return (isinstance(filename, str)
+                and filename.casefold().endswith(cls._VIDEO_FILENAME_SUFFIXES))
+
+    @classmethod
+    def _first_output_reference(cls, nodes, field: str, predicate=None) -> str | None:
+        """Return the first valid reference in one ranked ComfyUI UI field."""
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            items = node.get(field, ())
+            if not isinstance(items, (list, tuple)):
+                continue
+            for item in items:
+                if predicate is not None and not predicate(node, item):
                     continue
-                filename = image.get("filename")
-                subfolder = image.get("subfolder", "")
-                folder_type = image.get("type", "output")
-                if isinstance(filename, str) and filename:
-                    if not isinstance(subfolder, str) or not isinstance(folder_type, str):
-                        continue
-                    try:
-                        ComfyUIAdapter._validate_output_location(
-                            filename, subfolder, folder_type,
-                        )
-                    except ValueError:
-                        continue
-                    query = http_parse.urlencode({
-                        "filename": filename,
-                        "subfolder": subfolder,
-                        "type": folder_type,
-                    })
-                    return f"/view?{query}", 0
-            videos = node.get("gifs", ()) if isinstance(node, dict) else ()
-            for video in videos if isinstance(videos, (list, tuple)) else ():
-                if not isinstance(video, dict):
-                    continue
-                filename = video.get("filename")
-                subfolder = video.get("subfolder", "")
-                folder_type = video.get("type", "output")
-                if isinstance(filename, str) and filename:
-                    if not isinstance(subfolder, str) or not isinstance(folder_type, str):
-                        continue
-                    try:
-                        ComfyUIAdapter._validate_output_location(
-                            filename, subfolder, folder_type,
-                        )
-                    except ValueError:
-                        continue
-                    query = http_parse.urlencode({
-                        "filename": filename,
-                        "subfolder": subfolder,
-                        "type": folder_type,
-                    })
-                    return f"/view?{query}", 0
+                reference = cls._output_item_reference(item)
+                if reference is not None:
+                    return reference
         return None
+
+    @classmethod
+    def output_reference(cls, history: dict) -> tuple[str, int] | None:
+        """Select a safe final media reference, preferring video over previews.
+
+        History is a per-node UI payload rather than a fixed media schema.  Old
+        video nodes commonly use ``gifs``/``videos``; current ComfyUI can use
+        ``images`` plus the ``animated`` marker for ``PreviewVideo``.  Search
+        each media class across all nodes before falling back to still images,
+        so an earlier preview cannot mask a later final video.
+        """
+        outputs = history.get("outputs", {}) if isinstance(history, dict) else {}
+        nodes = tuple(outputs.values()) if isinstance(outputs, dict) else ()
+        for field in ("gifs", "videos"):
+            reference = cls._first_output_reference(nodes, field)
+            if reference is not None:
+                return reference, 0
+        reference = cls._first_output_reference(nodes, "images", cls._is_video_image)
+        if reference is not None:
+            return reference, 0
+        reference = cls._first_output_reference(nodes, "images")
+        return (reference, 0) if reference is not None else None
 
     def download(self, path: str) -> bytes:
         if not isinstance(path, str):
@@ -211,10 +279,10 @@ class ComfyUIAdapter:
         })
         req = http_request.Request(self.base_url + f"/view?{canonical_query}", method="GET")
         try:
-            with http_request.urlopen(req, timeout=self.timeout) as response:
+            with self._opener.open(req, timeout=self.timeout) as response:
                 return self._read_limited(response, self.max_download_bytes)
         except http_error.HTTPError as exc:
-            raise RuntimeError(f"comfy_http_{exc.code}") from exc
+            self._raise_http_error(exc)
 
     def run_to_artifact(self, workflow: dict, store, *, client_id: str | None = None,
                         max_polls: int = 30) -> dict:

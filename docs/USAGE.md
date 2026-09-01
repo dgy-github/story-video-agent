@@ -268,7 +268,9 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 
 ### ComfyUI
 
-`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL；输出下载只接受适配器生成的规范 `/view?filename=...&subfolder=...&type=...` 引用，且会拒绝路径穿越、ComfyUI `[input]`/`[output]`/`[temp]` 注解、控制字符、Windows 设备别名和非 `output`/`temp` 命名空间。响应/下载分别默认限制为 2 MiB / 512 MiB，可在构造器显式收紧。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
+`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL，不能包含空白或控制字符；适配器拒绝重定向，因而请求不会静默离开显式配置的 ComfyUI 端点。成功和错误控制面响应均限制为默认 2 MiB，下载默认限制为 512 MiB，畸形 JSON、非对象响应和超限错误正文都会 fail-closed。
+
+输出下载只接受适配器生成的规范 `/view?filename=...&subfolder=...&type=...` 引用，且会拒绝路径穿越、ComfyUI `[input]`/`[output]`/`[temp]` 注解、控制字符、Windows 设备别名和非 `output`/`temp` 命名空间。`output_reference()` 会先跨全部节点查找视频候选（旧版 `gifs`/`videos`，或当前 ComfyUI `images` 的 `animated` 标记/视频后缀），再回退到普通图片，避免预览图遮住最终视频。该规则参考固定版本的 [ComfyUI `SavedImages` UI 序列化](https://github.com/Comfy-Org/ComfyUI/blob/3216c62e9962c3babd28a4dfea6e5aef50b8fe16/comfy_api/latest/_ui.py#L44-L55)；自定义节点仍可能有非标准 history 字段。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
 
 ## 7. 失败、预算与恢复
 
