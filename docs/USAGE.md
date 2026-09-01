@@ -240,6 +240,9 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 - 异步头：`X-DashScope-Async: enable`
 - 轮询：`GET /tasks/{task_id}`
 
+适配器首轮立即查询，后续仍为 `PENDING`/`RUNNING` 时默认每 15 秒查询一次，最多执行
+`max_polls` 次；可通过构造器或 `from_environment()` 的 `poll_interval_seconds` 调整，必须是
+有限正数。这样不会在长任务期间忙轮询；测试可替换 `story_video_agent.dashscope.time.sleep`。
 推荐通过 `DashScopeWanAdapter.from_environment()` 读取环境变量，优先级为：
 `DASHSCOPE_WORKSPACE_KEY` → `NANOCODEX_DASHSCOPE_WORKSPACE_KEY` → `DASHSCOPE_API_KEY` → `NANOCODEX_VL_API_KEY`。日志、prompt、artifact 中不得出现 key。BugleCat 未证实取消 endpoint，所以 `cancel()` 明确抛出 `NotImplementedError`；不要把它包装成取消成功。
 

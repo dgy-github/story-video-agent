@@ -13,5 +13,6 @@ capability 的 artifact store。测试使用标准库 fake HTTP server。
 
 `DashScopeWanAdapter` 复用了 BugleCat `DashScopeMediaProvider` 的 Wan 契约（默认
 `wan2.1-t2v-turbo`、`/api/v1`、异步 header、`output.task_id` 和 `output.task_status`）。
-真实 key、费用和生产取消语义仍由主项目 capability 管理；本项目只提供协议 adapter 和
-fake HTTP 证据。
+首轮轮询立即执行，非终态结果之间默认等待 15 秒，并保留 `max_polls` 上限；task ID 按单一路径
+段 URL 编码。真实 key、费用和生产取消语义仍由主项目 capability 管理；本项目只提供协议 adapter
+和 fake HTTP 证据。该间隔遵循 [DashScope 视频 API 的轮询建议](https://help.aliyun.com/zh/model-studio/developer-reference/text-to-video-api-reference)；它不等同于真实 API、费用或 artifact 存储验证。

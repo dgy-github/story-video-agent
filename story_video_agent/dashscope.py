@@ -1,8 +1,11 @@
 """DashScope Wan async video adapter, aligned with BugleCat's Rust provider."""
 from __future__ import annotations
 import json
+import math
 import os
+import time
 from urllib import request as http_request, error as http_error
+from urllib.parse import quote
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
 DEFAULT_VIDEO_MODEL = "wan2.1-t2v-turbo"
@@ -11,7 +14,8 @@ DEFAULT_VIDEO_MODEL = "wan2.1-t2v-turbo"
 class DashScopeWanAdapter:
     @classmethod
     def from_environment(cls, *, base_url: str = DEFAULT_BASE_URL, timeout: float = 30.0,
-                         max_polls: int = 150) -> "DashScopeWanAdapter":
+                         max_polls: int = 150,
+                         poll_interval_seconds: float = 15.0) -> "DashScopeWanAdapter":
         """Load key using BugleCat-compatible precedence without exposing its value."""
         key = (os.getenv("DASHSCOPE_WORKSPACE_KEY") or os.getenv("NANOCODEX_DASHSCOPE_WORKSPACE_KEY") or
                os.getenv("DASHSCOPE_API_KEY") or os.getenv("NANOCODEX_VL_API_KEY"))
@@ -19,15 +23,33 @@ class DashScopeWanAdapter:
             # ``vl_api_key`` is a config field, not normally an environment variable;
             # callers should pass its value explicitly after secure config loading.
             raise ValueError("DashScope key not configured; provide workspace/API key explicitly")
-        return cls(key, base_url=base_url, timeout=timeout, max_polls=max_polls)
+        return cls(key, base_url=base_url, timeout=timeout, max_polls=max_polls,
+                   poll_interval_seconds=poll_interval_seconds)
 
     def __init__(self, api_key: str, *, base_url: str = DEFAULT_BASE_URL,
-                 timeout: float = 30.0, max_polls: int = 150):
+                 timeout: float = 30.0, max_polls: int = 150,
+                 poll_interval_seconds: float = 15.0):
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("DashScope API key is required")
-        if max_polls < 1:
+        if (not isinstance(max_polls, int) or isinstance(max_polls, bool)
+                or max_polls < 1):
             raise ValueError("max_polls must be positive")
-        self._api_key, self.base_url, self.timeout, self.max_polls = api_key, base_url.rstrip("/"), timeout, max_polls
+        if (not isinstance(poll_interval_seconds, (int, float))
+                or isinstance(poll_interval_seconds, bool)
+                or not math.isfinite(poll_interval_seconds)
+                or poll_interval_seconds <= 0):
+            raise ValueError("poll_interval_seconds must be a finite positive number")
+        self._api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.max_polls = max_polls
+        self.poll_interval_seconds = float(poll_interval_seconds)
+
+    @staticmethod
+    def _validate_task_id(task_id: str) -> str:
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id is required")
+        return task_id
 
     def _call(self, method: str, path: str, payload=None):
         data = None if payload is None else json.dumps(payload).encode()
@@ -55,11 +77,13 @@ class DashScopeWanAdapter:
         if negative_prompt and negative_prompt.strip(): body["input"]["negative_prompt"] = negative_prompt
         result = self._call("POST", "/services/aigc/video-generation/video-synthesis", body)
         task_id = result.get("output", {}).get("task_id") if isinstance(result, dict) else None
-        if not isinstance(task_id, str) or not task_id: raise RuntimeError("DashScope response missing task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise RuntimeError("DashScope response missing task_id")
         return task_id
 
     def poll(self, task_id: str) -> dict:
-        result = self._call("GET", f"/tasks/{task_id}")
+        task_id = self._validate_task_id(task_id)
+        result = self._call("GET", f"/tasks/{quote(task_id, safe='')}")
         output = result.get("output", {}) if isinstance(result, dict) else {}
         raw = output.get("task_status", "")
         state = {"PENDING": "queued", "RUNNING": "running", "SUCCEEDED": "succeeded",
@@ -70,13 +94,16 @@ class DashScopeWanAdapter:
                 "error": result.get("message") or output.get("message")}
 
     def wait(self, task_id: str) -> dict:
-        for _ in range(self.max_polls):
+        task_id = self._validate_task_id(task_id)
+        for attempt in range(self.max_polls):
             result = self.poll(task_id)
             if result["state"] in {"succeeded", "failed", "cancelled", "unknown"}:
                 if result["state"] == "succeeded" and not result["urls"]:
                     raise RuntimeError("DashScope succeeded without video URL")
                 if result["state"] == "unknown": raise RuntimeError("unknown DashScope task status")
                 return result
+            if attempt + 1 < self.max_polls:
+                time.sleep(self.poll_interval_seconds)
         raise TimeoutError("DashScope task polling timed out")
 
     def generate(self, prompt: str, **kwargs) -> dict:
@@ -89,6 +116,5 @@ class DashScopeWanAdapter:
         a cancellation operation.  The caller must use the Rust capability's
         persisted task state until an official endpoint is verified.
         """
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError("task_id is required")
+        self._validate_task_id(task_id)
         raise NotImplementedError("DashScope task cancellation is not verified")

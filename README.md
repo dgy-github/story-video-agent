@@ -141,8 +141,9 @@ Rust v1：`prepare_rust_execution()` 会校验 hash 绑定的 companion plan，�
 
 `DashScopeWanAdapter` 已按 BugleCat 的 `ncx-provider` 实现对齐：默认模型为
 `wan2.1-t2v-turbo`，调用 `/services/aigc/video-generation/video-synthesis`，使用异步
-task polling 和 1–10 秒时长约束。构造器只接受显式传入的 key；密钥不会写日志、prompt 或
-artifact。测试使用本地 fake HTTP server，因此不会产生阿里云费用。BugleCat 当前只验证
+task polling 和 1–10 秒时长约束；轮询默认首请求立即发出，后续非终态查询间隔 15 秒，且仍受
+`max_polls` 上限约束。构造器只接受显式传入的 key；密钥不会写日志、prompt 或 artifact。
+测试使用本地 fake HTTP server，因此不会产生阿里云费用。BugleCat 当前只验证
 提交与轮询契约，未验证任务取消 endpoint；因此 `cancel()` 明确抛出
 `NotImplementedError`，由 Rust capability 负责持久化取消状态，避免伪造云端取消成功。
 
