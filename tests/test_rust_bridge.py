@@ -18,4 +18,14 @@ class RustBridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError): normalize_gateway_task_status({"schema":"media-gateway-task-status/v1","status":"succeeded"})
         with self.assertRaises(ValueError): normalize_gateway_task_status({"schema":"media-gateway-task-status/v1","status":"mystery"})
 
+    def test_timeout_is_a_v1_compatible_failed_status(self):
+        payload = {"schema":"media-gateway-task-status/v1", "status":"failed", "error":"timeout"}
+        schema = json.loads((Path(__file__).parents[1]/"contracts/media-agent/media-gateway-task-status-v1.json").read_text())
+        jsonschema.Draft202012Validator(schema).validate(payload)
+        self.assertEqual(normalize_gateway_task_status(payload), payload)
+        with self.assertRaises(ValueError):
+            normalize_gateway_task_status({"schema":"media-gateway-task-status/v1", "status":"timed_out"})
+        with self.assertRaises(ValueError):
+            normalize_gateway_task_status({"schema":"media-gateway-task-status/v1", "status":"failed", "error":""})
+
 if __name__ == "__main__": unittest.main()

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import jsonschema
+from referencing import Registry, Resource
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -13,6 +14,18 @@ from story_video_agent.action_units import classic_action_unit, FIDELITY_WEIGHTS
 
 
 class VideoWorkflowTests(unittest.TestCase):
+    @staticmethod
+    def contract_validator(name: str):
+        """Resolve local contract refs without reaching the placeholder schema host."""
+        contracts = Path(__file__).parents[1] / "contracts/media-agent"
+        resources = []
+        for path in contracts.glob("*.json"):
+            schema = json.loads(path.read_text(encoding="utf-8"))
+            if "$id" in schema:
+                resources.append((schema["$id"], Resource.from_contents(schema)))
+        root = json.loads((contracts / name).read_text(encoding="utf-8"))
+        return jsonschema.Draft202012Validator(root, registry=Registry().with_resources(resources))
+
     def test_request_uses_immutable_image_and_story_spans(self):
         workflow = VideoPromptWorkflow("video-project-1")
         request = workflow.build_request(
@@ -23,8 +36,7 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertEqual(request["schema"], "video-generation-request/v1")
         self.assertEqual(len(workflow.requests), 1)
         self.assertIn("横向跟拍", request["prompt"])
-        schema_path = Path(__file__).parents[1] / "contracts/media-agent/video-generation-request-v1.json"
-        jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(request)
+        self.contract_validator("video-generation-request-v1.json").validate(request)
 
     def test_untrusted_paths_and_missing_story_spans_fail_closed(self):
         workflow = VideoPromptWorkflow("video-project-1")
@@ -54,14 +66,10 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertEqual(result["fine_request"]["provider"], "kling")
         self.assertEqual(result["stages"][0]["request"]["generation_tier"], "coarse")
         self.assertEqual(result["fine_request"]["request"]["generation_tier"], "fine")
-        schema_path = Path(__file__).parents[1] / "contracts/media-agent/video-generation-request-v1.json"
-        validator = jsonschema.Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")))
+        validator = self.contract_validator("video-generation-request-v1.json")
         validator.validate(result["stages"][0]["request"])
         validator.validate(result["fine_request"]["request"])
-        pipeline_schema = Path(__file__).parents[1] / "contracts/media-agent/video-generation-pipeline-v1.json"
-        jsonschema.Draft202012Validator(
-            json.loads(pipeline_schema.read_text(encoding="utf-8"))
-        ).validate(result)
+        self.contract_validator("video-generation-pipeline-v1.json").validate(result)
 
     def test_pipeline_stops_when_quality_fails(self):
         result = VideoPromptWorkflow("video-project-1").build_pipeline(
@@ -151,6 +159,7 @@ class VideoWorkflowTests(unittest.TestCase):
         self.assertEqual(coarse["action_control_bundle"]["schema"], "action-control-bundle/v1")
         self.assertIn("action-control-bundle/v1", coarse["prompt"])
         self.assertIsNotNone(result["fine_request"])
+        self.contract_validator("video-generation-request-v1.json").validate(coarse)
 
     def test_scene_constraint_or_missing_action_metrics_blocks_fine_generation(self):
         scene = build_scene_control_bundle(
@@ -174,7 +183,9 @@ class VideoWorkflowTests(unittest.TestCase):
 
     def test_raw_observations_are_converted_and_carried_by_the_pipeline(self):
         def payload(kind, source, data):
-            return {"schema": f"{kind}-observation/v1", "source": source, "confidence": .9, "data": data}
+            return {"schema": f"{kind}-observation/v1", "source": source, "confidence": .9, "data": data,
+                    "evidence_refs": [{"artifact_ref": "artifact://sha256/" + "a" * 64,
+                                        "start_seconds": 0, "end_seconds": 1, "story_span": "scene:1"}]}
         observations = {
             "pose": payload("pose", "mediapipe", [
                 {"time_seconds": 0, "joints": {"hip_l": [0, 0], "hip_r": [.2, 0]}},
@@ -188,11 +199,20 @@ class VideoWorkflowTests(unittest.TestCase):
         metrics = {name: .9 for name in ("story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free")}
         result = VideoPromptWorkflow("p1").build_pipeline(
             "artifact://sha256/" + "a" * 64, ["scene:1"],
-            {"motion": "固定镜头", "facing_direction": "right"},
+            {"motion": "固定镜头", "facing_direction": "right", "evidence_refs": [{"artifact_ref": "artifact://sha256/" + "a" * 64, "start_seconds": 0, "end_seconds": 1}]},
             quality=metrics, observations=observations,
-            previous_shot={"facing_direction": "right"},
+            scene_requirements={
+                "camera_actor": "required", "ownership": "not_applicable",
+                "interaction": "not_applicable", "occlusion": "not_applicable",
+                "continuity": "required", "dialogue": "not_applicable", "face": "not_applicable",
+            },
+            previous_shot={"facing_direction": "right", "evidence_refs": [{"artifact_ref": "artifact://sha256/" + "a" * 64, "start_seconds": 0, "end_seconds": 1}]},
         )
         scene = result["stages"][0]["request"]["scene_control_bundle"]
+        self.assertEqual(scene["schema"], "scene-control-bundle/v2")
+        self.assertIn("scene-control-bundle/v2", result["stages"][0]["request"]["prompt"])
         self.assertEqual(scene["observation_provenance"]["asr"]["source"], "whisper")
         self.assertEqual(scene["camera_actor"]["camera_track"][0]["x"], 0.0)
         self.assertIsNotNone(result["fine_request"])
+        self.contract_validator("video-generation-request-v1.json").validate(
+            result["stages"][0]["request"])

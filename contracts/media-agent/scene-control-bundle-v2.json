@@ -1,0 +1,330 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/scene-control-bundle-v2.json",
+  "title": "Evidence-aware scene control constraints",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "camera_actor", "ownership", "interaction", "occlusion", "continuity", "dialogue", "observation_provenance", "requirements", "evidence"],
+  "properties": {
+    "schema": {"const": "scene-control-bundle/v2"},
+    "camera_actor": {"$ref": "#/$defs/cameraActor"},
+    "ownership": {"$ref": "#/$defs/ownership"},
+    "interaction": {"$ref": "#/$defs/interaction"},
+    "occlusion": {"$ref": "#/$defs/statusGroup"},
+    "continuity": {"$ref": "#/$defs/statusGroup"},
+    "dialogue": {"$ref": "#/$defs/dialogue"},
+    "observation_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pose", "objects", "occlusion", "face", "asr"],
+      "properties": {
+        "pose": {"$ref": "#/$defs/provenance"},
+        "objects": {"$ref": "#/$defs/provenance"},
+        "occlusion": {"$ref": "#/$defs/provenance"},
+        "face": {"$ref": "#/$defs/provenance"},
+        "asr": {"$ref": "#/$defs/provenance"}
+      }
+    },
+    "requirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["camera_actor", "ownership", "interaction", "occlusion", "continuity", "dialogue", "face"],
+      "properties": {
+        "camera_actor": {"const": "required"},
+        "ownership": {"enum": ["required", "not_applicable"]},
+        "interaction": {"enum": ["required", "not_applicable"]},
+        "occlusion": {"enum": ["required", "not_applicable"]},
+        "continuity": {"enum": ["required", "not_applicable"]},
+        "dialogue": {"enum": ["required", "not_applicable"]},
+        "face": {"enum": ["required", "not_applicable"]}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["camera_actor", "ownership", "interaction", "occlusion", "continuity", "dialogue", "face"],
+      "properties": {
+        "camera_actor": {"$ref": "#/$defs/evidence"},
+        "ownership": {"$ref": "#/$defs/evidence"},
+        "interaction": {
+          "allOf": [
+            {"$ref": "#/$defs/evidence"},
+            {
+              "if": {"properties": {"status": {"enum": ["satisfied", "violated"]}}},
+              "then": {"properties": {"sample_count": {"minimum": 2}}}
+            }
+          ]
+        },
+        "occlusion": {"$ref": "#/$defs/evidence"},
+        "continuity": {
+          "allOf": [
+            {"$ref": "#/$defs/evidence"},
+            {
+              "if": {"properties": {"status": {"enum": ["satisfied", "violated"]}}},
+              "then": {
+                "properties": {
+                  "sample_count": {"minimum": 2},
+                  "evidence_refs": {"minItems": 2}
+                }
+              }
+            }
+          ]
+        },
+        "dialogue": {"$ref": "#/$defs/evidence"},
+        "face": {"$ref": "#/$defs/evidence"}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"requirements": {"properties": {"camera_actor": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"camera_actor": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"ownership": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"ownership": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"ownership": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"ownership": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"interaction": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"interaction": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"interaction": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"interaction": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"occlusion": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"occlusion": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"occlusion": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"occlusion": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"continuity": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"continuity": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"continuity": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"continuity": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"dialogue": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"dialogue": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"dialogue": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"dialogue": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"face": {"const": "required"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"face": {"properties": {"required": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"requirements": {"properties": {"face": {"const": "not_applicable"}}}}},
+      "then": {"properties": {"evidence": {"properties": {"face": {"properties": {"required": {"const": false}}}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"camera_actor": {"properties": {"status": {"enum": ["satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"camera_actor": {"properties": {"invariant": {"const": "world = actor + camera"}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"camera_actor": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": false
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"ownership": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"ownership": {"properties": {"passed": {"const": true}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"ownership": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"ownership": {"properties": {"passed": {"const": false}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"interaction": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"interaction": {"properties": {"passed": {"const": true}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"interaction": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"interaction": {"properties": {"passed": {"const": false}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"occlusion": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"occlusion": {"properties": {"passed": {"const": true}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"occlusion": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"occlusion": {"properties": {"passed": {"const": false}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"continuity": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"continuity": {"properties": {"passed": {"const": true}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"continuity": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"continuity": {"properties": {"passed": {"const": false}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"dialogue": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"dialogue": {"properties": {"passed": {"const": true}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"dialogue": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"dialogue": {"properties": {"passed": {"const": false}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"face": {"properties": {"status": {"enum": ["not_applicable", "satisfied", "insufficient_evidence"]}}}}}}},
+      "then": {"properties": {"dialogue": {"properties": {"face": {"properties": {"passed": {"const": true}}}}}}}
+    },
+    {
+      "if": {"properties": {"evidence": {"properties": {"face": {"properties": {"status": {"const": "violated"}}}}}}},
+      "then": {"properties": {"dialogue": {"properties": {"face": {"properties": {"passed": {"const": false}}}}}}}
+    }
+  ],
+  "$defs": {
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "time_seconds": {"type": "number", "minimum": 0, "maximum": 5}
+      }
+    },
+    "cameraActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["camera_track", "actor_track", "world_track", "invariant"],
+      "properties": {
+        "camera_track": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/point"}},
+        "actor_track": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/point"}},
+        "world_track": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/point"}},
+        "invariant": {"const": "world = actor + camera"}
+      }
+    },
+    "statusGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "violations"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "violations": {"type": "array", "items": {"type": "string"}},
+        "event_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["objects", "passed", "event_count"],
+      "properties": {
+        "objects": {"type": "object"},
+        "passed": {"type": "boolean"},
+        "event_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "interaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "violations", "event_count"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "violations": {"type": "array", "items": {"type": "string"}},
+        "event_count": {"type": "integer", "minimum": 0}
+      }
+    },
+    "dialogue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "violations", "face"],
+      "properties": {
+        "passed": {"type": "boolean"},
+        "violations": {"type": "array", "items": {"type": "string"}},
+        "face": {"$ref": "#/$defs/statusGroup"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "confidence", "sample_count"],
+      "properties": {
+        "source": {"type": "string", "minLength": 1},
+        "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "sample_count": {"type": "integer", "minimum": 0},
+        "evidence_refs": {"type": "array", "items": {"$ref": "#/$defs/evidenceRef"}}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "required", "sample_count", "sources", "evidence_refs", "reason"],
+      "properties": {
+        "status": {"enum": ["satisfied", "violated", "not_applicable", "insufficient_evidence"]},
+        "required": {"type": "boolean"},
+        "sample_count": {"type": "integer", "minimum": 0},
+        "sources": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "evidence_refs": {"type": "array", "items": {"$ref": "#/$defs/evidenceRef"}},
+        "reason": {"type": "string", "minLength": 1}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"const": "not_applicable"}}},
+          "then": {
+            "properties": {
+              "required": {"const": false},
+              "reason": {"const": "declared_not_applicable"}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"status": {"const": "satisfied"}}},
+          "then": {
+            "properties": {
+              "required": {"const": true},
+              "reason": {"const": "evidence_validated"},
+              "sample_count": {"minimum": 1},
+              "sources": {"minItems": 1},
+              "evidence_refs": {"minItems": 1}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"status": {"const": "violated"}}},
+          "then": {
+            "properties": {
+              "required": {"const": true},
+              "reason": {"const": "constraint_violation"},
+              "sample_count": {"minimum": 1},
+              "sources": {"minItems": 1},
+              "evidence_refs": {"minItems": 1}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"status": {"const": "insufficient_evidence"}}},
+          "then": {
+            "properties": {
+              "required": {"const": true},
+              "reason": {"const": "required_evidence_missing"}
+            }
+          }
+        }
+      ]
+    },
+    "evidenceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_ref", "start_seconds", "end_seconds"],
+      "properties": {
+        "artifact_ref": {"type": "string", "pattern": "^artifact://sha256/[0-9a-f]{64}$"},
+        "start_seconds": {"type": "number", "minimum": 0, "maximum": 5},
+        "end_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
+        "story_span": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

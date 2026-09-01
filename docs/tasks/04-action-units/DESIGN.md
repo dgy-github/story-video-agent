@@ -6,4 +6,4 @@
 
 `generate_action_bundle()` 将动作单元转成 `action-control-bundle/v1`：包含关键帧 JSON、指定 FPS 的全轨迹采样、坐标系和动作约束 prompt；`export_action_bundle()` 以稳定排序序列化导出，便于版本控制和送入视频模型工作流。
 
-`observations.py` 提供真实模型结果的统一输入层：MediaPipe/OpenPose 姿态、YOLO 物体、ByteTrack 遮挡跟踪、InsightFace 面部事件、Whisper ASR。每份 payload 必须带版本 schema、来源和数据；归一化后保留来源与置信度，供 `scene-control-bundle` 解释器使用。当前不在 Python 侧绑定具体模型或下载权重。
+`observations.py` 提供真实模型结果的统一输入层：MediaPipe/OpenPose 姿态、YOLO 物体、ByteTrack 遮挡跟踪、InsightFace 面部事件、Whisper ASR。每份 payload 必须带版本 schema、来源和数据；归一化后保留来源与置信度，供 `scene-control-bundle/v2` 解释器使用。调用方还必须提交七类场景约束的 applicability manifest（相机/人物、所有权、交互、遮挡、连续性、对白、面部）；其中对白和面部事件可独立声明，避免把无对白镜头误判为缺面部证据。空 detector 结果不会自动变成通过，缺证据会产生 `insufficient_evidence`。当前不在 Python 侧绑定具体模型或下载权重。

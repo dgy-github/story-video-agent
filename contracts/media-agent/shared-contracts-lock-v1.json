@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/contracts/media-agent/shared-contracts-lock-v1.json",
+  "schema": "media-agent-contract-lock/v1",
+  "source": {
+    "repository": "dgy-github/microcodex-short-drama-studio",
+    "revision": "9dd650d27f6aa1408de3c4b7ad11f4a0c99c7674",
+    "contracts_path": "contracts/media-agent"
+  },
+  "contracts": [
+    {
+      "name": "media-gateway-task-status-v1.json",
+      "canonical_sha256": "aaaa703fe7e404632325acd631cc2cf22f056c6fdd0588a65e056b5d327b75d8"
+    },
+    {
+      "name": "media-gateway-task-v1.json",
+      "canonical_sha256": "c23685c8bb62f7caddde2edefe969a951c7e8217763c7dfc25acba87cadd1d8d"
+    }
+  ]
+}

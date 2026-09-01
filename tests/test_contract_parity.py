@@ -1,13 +1,95 @@
+import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 
-class ContractParityTests(unittest.TestCase):
-    def test_task_contracts_are_semantically_identical_to_main_rust_project(self):
-        local = Path(__file__).parents[1] / "contracts/media-agent"
-        main = Path(r"D:/github_dgy/microcodex-short-drama-studio/contracts/media-agent")
-        for name in ("media-gateway-task-v1.json", "media-gateway-task-status-v1.json"):
-            self.assertEqual(json.loads((local / name).read_text(encoding="utf-8")),
-                             json.loads((main / name).read_text(encoding="utf-8")), name)
 
-if __name__ == "__main__": unittest.main()
+class ContractParityTests(unittest.TestCase):
+    CONTRACTS_DIR = Path(__file__).parents[1] / "contracts/media-agent"
+    LOCK_PATH = CONTRACTS_DIR / "shared-contracts-lock-v1.json"
+    UPSTREAM_REPOSITORY = "dgy-github/microcodex-short-drama-studio"
+    UPSTREAM_ENV = "MICROCODEX_MAIN_CONTRACTS"
+
+    @staticmethod
+    def _read_json(path: Path):
+        def reject_non_standard_constant(value: str):
+            raise ValueError(f"{path} contains non-standard JSON constant {value!r}")
+
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=reject_non_standard_constant,
+        )
+
+    @classmethod
+    def _canonical_digest(cls, path: Path) -> str:
+        canonical = json.dumps(
+            cls._read_json(path),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def _locked_contracts(self):
+        lock = self._read_json(self.LOCK_PATH)
+        self.assertEqual(
+            set(lock), {"$schema", "$id", "schema", "source", "contracts"},
+            "unexpected shared-contract lock fields",
+        )
+        self.assertEqual(lock["schema"], "media-agent-contract-lock/v1")
+        self.assertEqual(
+            set(lock["source"]), {"repository", "revision", "contracts_path"},
+            "unexpected shared-contract source fields",
+        )
+        self.assertEqual(lock["source"]["repository"], self.UPSTREAM_REPOSITORY)
+        self.assertRegex(lock["source"]["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(lock["source"]["contracts_path"], "contracts/media-agent")
+        self.assertIsInstance(lock["contracts"], list)
+        self.assertGreater(len(lock["contracts"]), 0)
+
+        locked = {}
+        for entry in lock["contracts"]:
+            self.assertEqual(set(entry), {"name", "canonical_sha256"})
+            name = entry["name"]
+            self.assertRegex(name, r"^[A-Za-z0-9][A-Za-z0-9._-]*\.json$")
+            self.assertEqual(Path(name).name, name)
+            self.assertRegex(entry["canonical_sha256"], r"^[0-9a-f]{64}$")
+            self.assertNotIn(name, locked, f"duplicate contract lock entry: {name}")
+            locked[name] = entry["canonical_sha256"]
+        self.assertEqual(list(locked), sorted(locked), "contract lock entries must be sorted")
+        return locked
+
+    def test_vendored_task_contracts_match_the_lock(self):
+        """Always detect local contract drift, even without a sibling checkout."""
+        for name, expected_digest in self._locked_contracts().items():
+            path = self.CONTRACTS_DIR / name
+            self.assertTrue(path.is_file(), f"missing vendored contract: {name}")
+            self.assertEqual(self._canonical_digest(path), expected_digest, name)
+
+    def test_locked_task_contracts_match_the_checked_out_rust_project(self):
+        """CI supplies an upstream checkout; local runs may opt in with an env var."""
+        configured = os.environ.get(self.UPSTREAM_ENV)
+        if not configured:
+            in_ci = os.environ.get("CI", "").lower() == "true" or os.environ.get("GITHUB_ACTIONS") == "true"
+            if in_ci:
+                self.fail(
+                    f"{self.UPSTREAM_ENV} must be set in CI; refusing to hide parity drift"
+                )
+            self.skipTest(f"{self.UPSTREAM_ENV} is required for cross-repository parity")
+        upstream = Path(configured)
+        self.assertTrue(upstream.is_dir(), f"upstream contracts directory does not exist: {upstream}")
+        for name, expected_digest in self._locked_contracts().items():
+            local_path = self.CONTRACTS_DIR / name
+            upstream_path = upstream / name
+            self.assertTrue(upstream_path.is_file(), f"upstream contract is missing: {name}")
+            self.assertEqual(self._canonical_digest(upstream_path), expected_digest, name)
+            self.assertEqual(
+                self._canonical_digest(local_path),
+                self._canonical_digest(upstream_path),
+                name,
+            )
+
+if __name__ == "__main__":
+    unittest.main()

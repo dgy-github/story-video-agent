@@ -87,7 +87,10 @@ class FakeProvider:
 class TrustedCapabilitySimulator:
     """Simulates the Rust boundary: persistence, budget, retry, cancellation and artifacts."""
 
-    TERMINAL = {"succeeded", "failed", "cancelled", "timed_out"}
+    # Keep persisted task states aligned with media-gateway-task-status/v1.  A
+    # timeout is a failed task with a machine-readable reason, not a sixth wire
+    # status: the Rust gateway exposes bounded polling as a Timeout error.
+    TERMINAL = {"succeeded", "failed", "cancelled"}
 
     def __init__(self, state_path: Path, store: ArtifactStore, provider: FakeProvider,
                  *, budget_fen: int = 10_000, price_fen: int = 100,
@@ -100,18 +103,45 @@ class TrustedCapabilitySimulator:
         self.max_retries = max_retries
         self.timeout_polls = timeout_polls
         self.state = self._load()
+        if self._migrate_legacy_timeout_tasks():
+            self._save()
 
-    def submit(self, request: dict[str, Any]) -> dict[str, Any]:
+    def submit(self, request: dict[str, Any], *, idempotency_key: str | None = None) -> dict[str, Any]:
+        """Create one task for a canonical request, rejecting ambiguous retries.
+
+        ``request_id`` remains the primary task identifier.  An explicit
+        ``idempotency_key`` additionally permits equivalent requests with a
+        different request ID to reuse the first task without persisting the raw
+        key in the state file.
+        """
+        if not isinstance(request, dict):
+            raise ValueError("request must be an object")
         request_id = request.get("request_id")
         if not isinstance(request_id, str) or not request_id:
             raise ValueError("request_id is required")
+        request_fingerprint = self._canonical_sha256(request)
+        semantic_fingerprint = self._canonical_sha256({
+            name: value for name, value in request.items() if name != "request_id"
+        })
+        idempotency_fingerprint = self._idempotency_key_fingerprint(idempotency_key)
         existing = self.state["tasks"].get(request_id)
         if existing:
+            if existing.get("request_fingerprint") != request_fingerprint:
+                raise ValueError("request_id is already bound to a different request")
             return dict(existing)
+        if idempotency_fingerprint is not None:
+            existing = self._task_for_idempotency_key(idempotency_fingerprint)
+            if existing:
+                if existing.get("semantic_fingerprint") != semantic_fingerprint:
+                    raise ValueError("idempotency_key is already bound to a different request")
+                return dict(existing)
         if self.state["reserved_fen"] + self.state["spent_fen"] + self.price_fen > self.budget_fen:
             raise RuntimeError("budget_exceeded")
         task = {"request_id": request_id, "state": "queued", "poll_count": 0,
                 "retry_count": 0, "reserved_fen": self.price_fen, "artifact_ref": None,
+                "request_fingerprint": request_fingerprint,
+                "semantic_fingerprint": semantic_fingerprint,
+                "idempotency_key_fingerprint": idempotency_fingerprint,
                 "events": ["submitted"]}
         self.state["tasks"][request_id] = task
         self.state["reserved_fen"] += self.price_fen
@@ -125,7 +155,7 @@ class TrustedCapabilitySimulator:
             return dict(task)
         task["poll_count"] += 1
         if task["poll_count"] > self.timeout_polls:
-            self._finish(task, "timed_out", charge=False)
+            self._finish_timeout(task)
             return dict(task)
         response = self.provider.poll(request_id)
         state = response.get("state")
@@ -166,6 +196,12 @@ class TrustedCapabilitySimulator:
             task["error"] = error
             self._finish(task, "failed", charge=False)
 
+    def _finish_timeout(self, task: dict[str, Any]) -> None:
+        """Record timeout using the v1-compatible failed status and reason."""
+        task["error"] = "timeout"
+        task["events"].append("error:timeout")
+        self._finish(task, "failed", charge=False)
+
     def _finish(self, task: dict[str, Any], state: str, *, charge: bool) -> None:
         if task["reserved_fen"]:
             self.state["reserved_fen"] -= task["reserved_fen"]
@@ -182,10 +218,65 @@ class TrustedCapabilitySimulator:
         except KeyError as exc:
             raise KeyError("unknown request_id") from exc
 
+    @staticmethod
+    def _canonical_sha256(value: Any) -> str:
+        """Return a stable digest for JSON-safe data without retaining its contents."""
+        try:
+            canonical = json.dumps(
+                value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("request must be canonically JSON serializable") from exc
+        return hashlib.sha256(canonical).hexdigest()
+
+    @staticmethod
+    def _idempotency_key_fingerprint(idempotency_key: str | None) -> str | None:
+        if idempotency_key is None:
+            return None
+        if not isinstance(idempotency_key, str) or not idempotency_key:
+            raise ValueError("idempotency_key must be a non-empty string")
+        return hashlib.sha256(b"idempotency-key/v1\0" + idempotency_key.encode("utf-8")).hexdigest()
+
+    def _task_for_idempotency_key(self, key_fingerprint: str) -> dict[str, Any] | None:
+        matches = [
+            task for task in self.state["tasks"].values()
+            if task.get("idempotency_key_fingerprint") == key_fingerprint
+        ]
+        if len(matches) > 1:
+            raise ValueError("idempotency_key is ambiguously bound in persisted state")
+        return matches[0] if matches else None
+
     def _load(self) -> dict[str, Any]:
         if not self.state_path.exists():
             return {"tasks": {}, "reserved_fen": 0, "spent_fen": 0}
         return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def _migrate_legacy_timeout_tasks(self) -> bool:
+        """Normalize pre-v1-compatible ``timed_out`` records during recovery."""
+        changed = False
+        for task in self.state.get("tasks", {}).values():
+            if task.get("state") != "timed_out":
+                continue
+            reservation = task.get("reserved_fen", 0)
+            reserved_total = self.state.get("reserved_fen", 0)
+            if (not isinstance(reservation, int) or reservation < 0
+                    or not isinstance(reserved_total, int) or reserved_total < reservation):
+                raise ValueError("legacy timeout budget state is inconsistent")
+            self.state["reserved_fen"] = reserved_total - reservation
+            task["reserved_fen"] = 0
+            task["state"] = "failed"
+            task["error"] = "timeout"
+            events = task.setdefault("events", [])
+            # Do not leak the retired terminal token through the recovered
+            # event stream; retain the cause as its own stable event instead.
+            task["events"] = [event for event in events if event != "timed_out"]
+            events = task["events"]
+            if "error:timeout" not in events:
+                events.append("error:timeout")
+            if not events or events[-1] != "failed":
+                events.append("failed")
+            changed = True
+        return changed
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)

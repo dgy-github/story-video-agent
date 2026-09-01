@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/generation-admission-v1.json",
+  "title": "Video generation RAT-lite diagnostic record v1",
+  "description": "Advisory condition-path observations; this record never authorizes a provider call or changes a quality gate.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "evidence_available",
+    "evidence_used",
+    "generation_valid",
+    "should_stop_or_escalate",
+    "policy_followed",
+    "evidence_refs",
+    "observation_refs",
+    "evaluator"
+  ],
+  "properties": {
+    "schema": {"const": "generation-admission/v1"},
+    "evidence_available": {"$ref": "#/$defs/state"},
+    "evidence_used": {"$ref": "#/$defs/state"},
+    "generation_valid": {"$ref": "#/$defs/state"},
+    "should_stop_or_escalate": {"$ref": "#/$defs/state"},
+    "policy_followed": {"$ref": "#/$defs/state"},
+    "evidence_refs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"anyOf": [
+        {"$ref": "#/$defs/evidenceRef"},
+        {"type": "string", "pattern": "^[^\\s#]+#[^\\s#]+$"}
+      ]}
+    },
+    "observation_refs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evidence_available",
+        "evidence_used",
+        "generation_valid",
+        "should_stop_or_escalate",
+        "policy_followed"
+      ],
+      "properties": {
+        "evidence_available": {"$ref": "#/$defs/observationRefs"},
+        "evidence_used": {"$ref": "#/$defs/observationRefs"},
+        "generation_valid": {"$ref": "#/$defs/observationRefs"},
+        "should_stop_or_escalate": {"$ref": "#/$defs/observationRefs"},
+        "policy_followed": {"$ref": "#/$defs/observationRefs"}
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+        "version": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}
+      }
+    },
+    "reasons": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "state": {"enum": ["true", "false", "not_applicable"]},
+    "observationRefs": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^\\S+$"},
+      "uniqueItems": true
+    },
+    "evidenceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_ref", "start_seconds", "end_seconds"],
+      "properties": {
+        "artifact_ref": {"type": "string", "pattern": "^artifact://sha256/[0-9a-f]{64}$"},
+        "start_seconds": {"type": "number", "minimum": 0, "maximum": 5},
+        "end_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
+        "story_span": {"type": "string", "pattern": "^\\S(?:[\\s\\S]*\\S)?$"}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"evidence_available": {"const": "true"}}},
+      "then": {
+        "properties": {
+          "evidence_refs": {"minItems": 1},
+          "evidence_used": {"enum": ["true", "false"]}
+        }
+      },
+      "else": {
+        "properties": {
+          "evidence_refs": {"maxItems": 0},
+          "evidence_used": {"const": "not_applicable"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"evidence_available": {"const": "not_applicable"}}},
+      "then": {"properties": {"observation_refs": {"properties": {"evidence_available": {"maxItems": 0}}}}}
+    },
+    {
+      "if": {"properties": {"evidence_available": {"enum": ["true", "false"]}}},
+      "then": {"properties": {"observation_refs": {"properties": {"evidence_available": {"minItems": 1}}}}}
+    },
+    {
+      "if": {"properties": {"evidence_used": {"enum": ["true", "false"]}}},
+      "then": {"properties": {"observation_refs": {"properties": {"evidence_used": {"minItems": 1}}}}},
+      "else": {"properties": {"observation_refs": {"properties": {"evidence_used": {"maxItems": 0}}}}}
+    },
+    {
+      "if": {"properties": {"generation_valid": {"enum": ["true", "false"]}}},
+      "then": {"properties": {"observation_refs": {"properties": {"generation_valid": {"minItems": 1}}}}},
+      "else": {"properties": {"observation_refs": {"properties": {"generation_valid": {"maxItems": 0}}}}}
+    },
+    {
+      "if": {"properties": {"should_stop_or_escalate": {"enum": ["true", "false"]}}},
+      "then": {"properties": {"observation_refs": {"properties": {"should_stop_or_escalate": {"minItems": 1}}}}},
+      "else": {"properties": {"observation_refs": {"properties": {"should_stop_or_escalate": {"maxItems": 0}}}}}
+    },
+    {
+      "if": {"properties": {"policy_followed": {"enum": ["true", "false"]}}},
+      "then": {"properties": {"observation_refs": {"properties": {"policy_followed": {"minItems": 1}}}}},
+      "else": {"properties": {"observation_refs": {"properties": {"policy_followed": {"maxItems": 0}}}}}
+    }
+  ]
+}

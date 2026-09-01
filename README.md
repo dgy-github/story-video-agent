@@ -105,7 +105,7 @@ python -m unittest discover -s tests -p "test_*.py"
 
 真实检测器可通过 `observations_to_scene_bundle()` 接入同一数据边界：MediaPipe/OpenPose 的带时间戳姿态会被解释为人物根轨迹（可选逐帧相机轨迹），YOLO 物体事件、ByteTrack 遮挡身份、InsightFace 面部事件和 Whisper ASR 会一并生成场景 bundle，并保留 `source`、`confidence` 和样本数。模型安装和权重管理属于外部运行环境；缺少时间戳、根关节或非法来源会 fail-closed。
 
-`VideoPromptWorkflow.build_pipeline(..., observations=..., previous_shot=...)` 会自动生成并把 `scene-control-bundle/v1` 放入粗/精请求；也可以显式传入 `scene_control_bundle` 与 `action_control_bundle`。传入内置经典动作单元时会自动生成确定性动作控制 bundle；场景或动作门禁失败时不会创建精生成请求。
+`VideoPromptWorkflow.build_pipeline(..., observations=..., scene_requirements=..., previous_shot=...)` 会把原始观测解释为带 applicability 与证据状态的 `scene-control-bundle/v2`，并放入粗/精请求；兼容消费者仍可显式传入 `scene-control-bundle/v1`。传入内置经典动作单元时会自动生成确定性动作控制 bundle；场景或动作门禁失败时不会创建精生成请求。
 
 默认 Python 工作流仅生成 provider-neutral intent，不执行网络请求、鉴权、取消、计费或
 artifact 写入。`DashScopeWanAdapter` 和 `ComfyUIAdapter` 是需要显式实例化的协议连接器，

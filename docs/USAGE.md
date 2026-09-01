@@ -13,7 +13,7 @@
 | FFmpeg 裁剪/补段/拼接 | 已实现本地媒体处理 | 携带 FFmpeg 的真实 MP4 测试 | AI 生成素材质量 |
 | artifact 存储、预算、重试、恢复 | 已实现模拟 trusted capability | 端到端模拟测试 | 主项目 Rust 生产进程 |
 | 动作单元与骨架轨迹 | 已实现确定性参考模型 | bundle/schema/轨迹测试 | 真实姿态模型推理 |
-| 观测 → 场景约束 | 已实现规则解释器 | 观测转换测试 | MediaPipe、YOLO、ByteTrack 等真实模型输出 |
+| 观测 → 场景约束 | 已实现 v2 证据门禁解释器 | 观测转换与缺证据拒绝测试 | MediaPipe、YOLO、ByteTrack 等真实模型输出 |
 | 视觉质量模型 | 只有指标门禁 | fail-closed 测试 | 真实质量检测模型 |
 | GitHub Actions | workflow 已提交并推送 | 本地配置检查；最新远端运行未全绿 | GitHub 远端运行结果 |
 
@@ -29,7 +29,7 @@ python -c "import json,pathlib,jsonschema; [jsonschema.Draft202012Validator.chec
 git diff --check
 ```
 
-测试不需要真实 API key，不会产生云端费用。当前本地测试覆盖 66 个用例；若测试数量变化，应以命令输出和对应 handoff 为准。
+测试不需要真实 API key，不会产生云端费用。当前本地测试为 84 passed；未配置兄弟 Rust checkout 时另有 1 个跨仓 parity 用例跳过，配置 `MICROCODEX_MAIN_CONTRACTS` 后为 84 passed。若测试数量变化，应以命令输出和对应 handoff 为准。
 
 ## 3. 最小视频编排
 
@@ -73,6 +73,12 @@ def payload(kind, source, data):
         "source": source,
         "confidence": 0.9,
         "data": data,
+        "evidence_refs": [{
+            "artifact_ref": "artifact://sha256/" + "b" * 64,
+            "start_seconds": 0,
+            "end_seconds": 1,
+            "story_span": "scene:1",
+        }],
     }
 
 observations = {
@@ -86,12 +92,28 @@ observations = {
     "asr": payload("asr", "whisper", []),
 }
 
+# 每个约束必须显式声明：不能把空 detector payload 当作“通过”。
+scene_requirements = {
+    "camera_actor": "required",
+    "ownership": "not_applicable",
+    "interaction": "not_applicable",
+    "occlusion": "not_applicable",
+    "continuity": "required",
+    "dialogue": "not_applicable",
+    "face": "not_applicable",
+}
+
 pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
     "artifact://sha256/" + "a" * 64,
     ["scene:1"],
-    {"motion": "固定镜头", "facing_direction": "right"},
-    previous_shot={"facing_direction": "right"},
+    {"motion": "固定镜头", "facing_direction": "right", "evidence_refs": [{
+        "artifact_ref": "artifact://sha256/" + "b" * 64, "start_seconds": 0, "end_seconds": 1,
+    }]},
+    previous_shot={"facing_direction": "right", "evidence_refs": [{
+        "artifact_ref": "artifact://sha256/" + "b" * 64, "start_seconds": 0, "end_seconds": 1,
+    }]},
     observations=observations,
+    scene_requirements=scene_requirements,
     quality={
         "story_alignment": 0.9, "identity_consistency": 0.9,
         "motion_quality": 0.9, "continuity": 0.9, "artifact_free": 0.9,
@@ -104,7 +126,8 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 - pose 必须带 `0..5` 秒内严格递增的 `time_seconds`，并能从 `hip_l`/`hip_r`、`hip`、`pelvis`、`shoulder_l` 或 `head` 推导人物根轨迹；逐帧 `camera` 可选，缺省为零轨迹。
 - object 观测可在条目中携带 `event`/`actor`，或使用 `events` 数组生成接触、抓握、转移、释放状态机。
 - occlusion、face、ASR 数据直接进入对应约束校验；ASR 区间必须递增且不超过 5 秒。
-- 非法来源、缺根关节、倒序时间、非有限坐标或不完整 payload 会拒绝构建，不会降级成“看起来可用”的请求。
+- 原始观测入口生成 `scene-control-bundle/v2`。每个组的 `evidence.status` 是 `satisfied`、`violated`、`not_applicable` 或 `insufficient_evidence`：只有调用方显式写 `not_applicable` 才不阻断；`required` 但缺少样本、来源或内容寻址的 `artifact_ref + 时间范围` 会阻止精生成并返回最早可修复阶段。连续性要求前后镜头各提供一个 evidence reference。
+- 非法来源、缺根关节、倒序时间、非有限坐标、不完整 payload 或不完整 applicability manifest 会拒绝构建，不会降级成“看起来可用”的请求。
 
 生成结果中的 `scene_control_bundle` 会同时放在粗、精请求中，并携带各观测来源、置信度和样本数。
 
@@ -162,11 +185,25 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 
 - 提交按 `request_id` 幂等，先预留预算，成功后结算。
 - transient error 在 `max_retries` 内重试；耗尽则释放预留金额。
-- 取消和超时是终态，重复调用保持幂等。
+- 取消和超时是终态，重复调用保持幂等；为兼容 Rust `media-gateway-task-status/v1`，超时编码为 `state: failed`、`error: timeout`，而不是额外的 wire status。
 - 成功下载必须通过 base64 解码和 SHA-256 artifact 完整性校验。
 - 进程重启后从状态文件恢复未完成任务。
 
 模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
+
+### RAT-lite 条件路径诊断
+
+`build_generation_admission()` 可生成可选的 `generation-admission/v1` 记录，并通过
+`VideoPromptWorkflow.build_pipeline(..., generation_admission=record)` 附加到质量评估阶段和
+流水线审计元数据。五个因素均为 `true`、`false` 或 `not_applicable`；适用因素必须有稳定的
+`observation_refs`，可用证据必须有内容寻址 span 或 `source#chunk` 引用。没有可信运行时、预算、
+策略或生成产物审查 trace 时应使用 `not_applicable`，不能从 prompt、来源元数据或模拟器结果推断
+通过。
+
+该记录是 advisory-only 诊断：即使其中某个因素为 `false`，也不会改变已有质量阈值、返工路由、
+候选选择或 provider 请求。旧的 `video-generation-pipeline/v1` 消费者若拒绝新增可选字段，需先
+升级到支持 `generation_admission` 的契约实现；不带该字段的旧流水线仍保持兼容。真实策略/预算
+判定和发布门禁仍由 Rust trusted capability 负责。
 
 ## 8. 契约索引
 
@@ -175,11 +212,22 @@ pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
 - `video-generation-request-v1.json`：单次生成 intent。
 - `video-generation-pipeline-v1.json`：粗→裁剪→补段→质检→精的计划。
 - `action-unit-v1.json` / `action-control-bundle-v1.json`：五秒动作与轨迹。
-- `scene-control-bundle-v1.json`：相机/人物、所有权、双人因果、遮挡身份、连续性、面部和对白。
+- `scene-control-bundle-v1.json`：兼容的相机/人物、所有权、双人因果、遮挡身份、连续性、面部和对白 bundle。
+- `scene-control-bundle-v2.json`：带显式 applicability manifest 和证据状态的场景 bundle；原始观测入口使用此版本。
+- `generation-admission-v1.json`：RAT-lite 五因素条件路径诊断（仅审计，不授权生成）。
 - `observation-v1.json`：模型观测的统一外壳。
 - `provider-*.json`、`media-gateway-*.json`：provider 和 Rust gateway 边界。
 
 契约版本遵循 SemVer 规则：破坏性字段变更必须发布新的主版本标识。
+
+其中 `media-gateway-task-v1.json` 和 `media-gateway-task-status-v1.json` 由 Rust
+主项目共享。`shared-contracts-lock-v1.json` 记录已审核上游提交和两个 schema 的规范化
+SHA-256：本地单测始终校验 vendored 文件是否与锁定内容一致，GitHub Actions 还会检出该
+上游提交并做语义比对。因此格式化差异不会误报，但字段漂移、缺文件或错误上游提交会失败。
+本地有主项目 checkout 时，可显式设置
+`MICROCODEX_MAIN_CONTRACTS=<主项目>/contracts/media-agent` 运行同一跨仓检查；
+不要把本机绝对路径写回测试。更新共享契约时，先在 Rust 主项目完成兼容性审查和提交，再在
+同一变更中更新本仓锁定 revision、digest 与 vendored schema。
 
 ## 9. 交付前检查
 

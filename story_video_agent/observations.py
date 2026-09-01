@@ -2,7 +2,7 @@
 
 The normalizers in this module deliberately do not run a detector.  They do,
 however, turn detector-shaped payloads into the concrete tracks consumed by
-``scene-control-bundle/v1``.  This keeps the model/runtime boundary explicit:
+``scene-control-bundle/v2``.  This keeps the model/runtime boundary explicit:
 the detector is external, while interpretation and fail-closed validation are
 deterministic and testable here.
 """
@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from .scene_constraints import build_scene_control_bundle
+from .scene_constraints import build_scene_control_bundle, validate_evidence_refs
 
 SUPPORTED_SOURCES = {"mediapipe", "openpose", "yolo", "bytetrack", "insightface", "whisper", "manual"}
 SOURCE_BY_KIND = {
@@ -31,7 +31,8 @@ def _source(payload: dict[str, Any], kind: str) -> dict[str, Any]:
     if confidence is not None and (not isinstance(confidence, (int, float)) or isinstance(confidence, bool)
                                    or not math.isfinite(confidence) or not 0 <= confidence <= 1):
         raise ValueError("observation confidence must be between 0 and 1")
-    return {"source": source, "confidence": confidence, "data": payload.get("data", [])}
+    return {"source": source, "confidence": confidence, "data": payload.get("data", []),
+            "evidence_refs": validate_evidence_refs(payload.get("evidence_refs", []))}
 
 def normalize_pose_observation(payload: dict[str, Any]) -> dict[str, Any]:
     result = _source(payload, "pose")
@@ -133,14 +134,20 @@ def _event_list(items: list[dict[str, Any]], *, nested_key: str | None = None) -
 def observations_to_scene_bundle(*, pose: dict[str, Any], objects: dict[str, Any],
                                  occlusion: dict[str, Any], face: dict[str, Any], asr: dict[str, Any],
                                  previous_shot: dict[str, Any] | None = None,
-                                 current_shot: dict[str, Any] | None = None) -> dict[str, Any]:
+                                 current_shot: dict[str, Any] | None = None,
+                                 scene_requirements: dict[str, str] | None = None) -> dict[str, Any]:
     """Interpret normalized detector payloads as a validated scene-control bundle.
 
     Object payloads may carry ownership events directly (``event``/``actor``)
     or in an ``events`` list.  Pose roots are derived from hip/pelvis joints;
     an optional per-frame ``camera`` point is kept separate from actor motion.
     No payload is treated as a successful generation or quality assessment.
+    ``scene_requirements`` is mandatory so an empty detector payload cannot be
+    mistaken for a passing constraint; each group must be declared ``required``
+    or ``not_applicable`` in the returned v2 bundle.
     """
+    if scene_requirements is None:
+        raise ValueError("scene_requirements must explicitly declare applicable constraints")
     inputs = observations_to_scene_inputs(pose=pose, objects=objects, occlusion=occlusion,
                                           face=face, asr=asr)
     camera, actor = _track_from_pose(inputs["pose"]["data"])
@@ -149,11 +156,14 @@ def observations_to_scene_bundle(*, pose: dict[str, Any], objects: dict[str, Any
     interaction_events = _event_list(inputs["pose"]["data"], nested_key="interactions")
     interaction_events.extend(_event_list(object_items, nested_key="interactions"))
     provenance = {name: {"source": payload["source"], "confidence": payload["confidence"],
-                         "sample_count": len(payload["data"])} for name, payload in inputs.items()}
+                         "sample_count": len(payload["data"]),
+                         "evidence_refs": payload["evidence_refs"]}
+                  for name, payload in inputs.items()}
     return build_scene_control_bundle(
         camera=camera, actor=actor, ownership_events=ownership_events,
         interaction_events=interaction_events, occlusion_track=inputs["occlusion"]["data"],
         previous_shot=previous_shot or {}, current_shot=current_shot or {},
         dialogue_events=inputs["asr"]["data"], face_events=inputs["face"]["data"],
         observation_provenance=provenance,
+        requirements=scene_requirements,
     )

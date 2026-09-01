@@ -9,6 +9,7 @@ from .action_units import validate_action_unit, assess_action_fidelity
 from .action_generator import generate_action_bundle, validate_action_control_bundle
 from .scene_constraints import assess_scene_control, validate_scene_control_bundle
 from .observations import observations_to_scene_bundle
+from .admission import validate_generation_admission
 
 
 class VideoPromptWorkflow:
@@ -37,12 +38,14 @@ class VideoPromptWorkflow:
                        crop_start_seconds: int = 0, crop_end_seconds: int | None = None,
                        missing_segments: list[dict[str, Any]] | None = None,
                        quality: dict[str, Any] | None = None,
+                       generation_admission: dict[str, Any] | None = None,
                        action_unit: dict[str, Any] | None = None,
                        action_metrics: dict[str, Any] | None = None,
                        action_violations: list[str] | None = None,
                        scene_control_bundle: dict[str, Any] | None = None,
                        action_control_bundle: dict[str, Any] | None = None,
                        observations: dict[str, dict[str, Any]] | None = None,
+                       scene_requirements: dict[str, str] | None = None,
                        previous_shot: dict[str, Any] | None = None,
                        coarse_provider: str = "aliyun",
                        coarse_model: str = "wan",
@@ -58,7 +61,12 @@ class VideoPromptWorkflow:
                 raise ValueError("observations must contain pose, objects, occlusion, face and asr")
             scene_control_bundle = observations_to_scene_bundle(**observations,
                                                                  previous_shot=previous_shot or {},
-                                                                 current_shot=shot)
+                                                                 current_shot=shot,
+                                                                 scene_requirements=scene_requirements)
+        elif scene_requirements is not None:
+            raise ValueError("scene_requirements requires raw observations")
+        admission_record = (validate_generation_admission(generation_admission)
+                            if generation_admission is not None else None)
         controls = self._validate_controls(scene_control_bundle, action_control_bundle)
         if action_control_bundle is None and action_unit is not None:
             action_id = action_unit.get("action_id") if isinstance(action_unit, dict) else None
@@ -103,13 +111,18 @@ class VideoPromptWorkflow:
                       "segments": supplements}
         assessment = {"stage": "quality_assessment", **assess_video_quality(quality),
                       "source_request_id": coarse_request["request_id"]}
+        if admission_record is not None:
+            # RAT-lite is an audit record.  It deliberately does not affect
+            # quality, retry routing, candidate selection, or provider intent.
+            assessment["generation_admission"] = admission_record
         if scene_control_bundle is not None:
             scene_assessment = assess_scene_control(scene_control_bundle)
             assessment["scene_control"] = scene_assessment
             if not scene_assessment["passed"]:
                 assessment["passed"] = False
+                reason_groups = scene_assessment.get("failed_groups", [])
                 assessment["failures"].append({"metric": "scene_control",
-                                               "reason": ",".join(scene_assessment["failed_groups"])})
+                                               "reason": ",".join(reason_groups)})
                 self._set_earliest_retry_stage(assessment, scene_assessment["retry_stage"])
         if action_unit is not None:
             validate_action_unit(action_unit)
@@ -130,6 +143,8 @@ class VideoPromptWorkflow:
         result = {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
                   "stages": [coarse, crop, supplement, assessment], "fine_request": fine,
                   "retry_history": ([assessment["retry_stage"]] if assessment["retry_stage"] else [])}
+        if admission_record is not None:
+            result["generation_admission"] = admission_record
         if scene_control_bundle is not None:
             result["scene_control_bundle"] = scene_control_bundle
         if action_control_bundle is not None:
@@ -203,7 +218,17 @@ class VideoPromptWorkflow:
     def _compose(shot: dict[str, Any], controls: dict[str, Any] | None = None) -> str:
         control_text = ""
         if controls and controls.get("scene_control_bundle"):
-            control_text += "；严格遵守 scene-control-bundle/v1 中的相机/人物、接触所有权、遮挡身份、连续性和对白约束"
+            # Keep the prompt's contract marker aligned with the bundle that
+            # is actually attached to the request.  v2 carries evidence and
+            # applicability semantics; labelling it as v1 would hide those
+            # guarantees from downstream prompt consumers.
+            scene_schema = controls["scene_control_bundle"].get(
+                "schema", "scene-control-bundle/v1"
+            )
+            control_text += (
+                f"；严格遵守 {scene_schema} 中的相机/人物、接触所有权、遮挡身份、"
+                "连续性和对白约束"
+            )
         if controls and controls.get("action_control_bundle"):
             control_text += "；严格遵守 action-control-bundle/v1 的关键帧、轨迹、阶段和硬约束"
         return (f"基于输入定帧；景别：{shot.get('framing', '中近景')}；"

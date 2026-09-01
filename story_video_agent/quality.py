@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 VIDEO_THRESHOLDS = {
@@ -9,6 +10,7 @@ VIDEO_THRESHOLDS = {
     "continuity": 0.80,
     "artifact_free": 0.85,
 }
+_OBSERVATION_REF = re.compile(r"^\S+$")
 
 
 def assess_video_quality(metrics: dict[str, Any] | None) -> dict[str, Any]:
@@ -39,3 +41,23 @@ def assess_video_quality(metrics: dict[str, Any] | None) -> dict[str, Any]:
             retry_stage = "supplement"
     return {"passed": not failures, "metrics": normalized, "failures": failures,
             "retry_stage": retry_stage}
+
+
+def quality_to_admission_factor(assessment: dict[str, Any], *,
+                                observation_ref: str | None = None) -> dict[str, Any]:
+    """Translate a trusted quality assessment into one RAT-lite observation.
+
+    Without a stable originating-run reference this remains
+    ``not_applicable``: a local planning calculation is not proof that a
+    generated artifact passed review.  The helper is intentionally advisory
+    and never changes the quality gate itself.
+    """
+    if not isinstance(assessment, dict) or not isinstance(assessment.get("passed"), bool):
+        raise ValueError("quality assessment must contain a boolean passed field")
+    if observation_ref is None:
+        return {"state": "not_applicable", "observation_refs": []}
+    if (not isinstance(observation_ref, str)
+            or not _OBSERVATION_REF.fullmatch(observation_ref)):
+        raise ValueError("observation_ref must be a non-blank reference")
+    return {"state": "true" if assessment["passed"] else "false",
+            "observation_refs": [observation_ref]}
