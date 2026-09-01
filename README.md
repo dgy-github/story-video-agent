@@ -1,5 +1,7 @@
 # Story Video Agent
 
+> 当前版本：`0.1.0a1`（pre-alpha）。支持 CPython 3.11 和 3.12；公开 JSON 契约使用独立 `/v1` 标识。pre-alpha Python API 可能变化，`v1` JSON 字段的破坏性变更必须发布新的契约版本。
+
 独立的故事视频 Agent 项目空间。MVP 将不可变图片 artifact 与故事/镜头 span 组合成
 可审计的视频生成请求；真实视频 provider、费用、存储、重试、取消和事件投递由共享的
 Rust trusted capability / story-runtime 承担。
@@ -27,6 +29,88 @@ provider intent，不代表项目内置任何 API 密钥或绕过 Rust provider�
 和验收条件；它仍然是执行输入，不是已生成的视频。实际裁剪、拼接和补段由主项目的
 Rust trusted media capability 执行。
 
+## 安装与请求示例
+
+```powershell
+python -m pip install --editable ".[test]"
+```
+
+```python
+from story_video_agent import VideoPromptWorkflow
+
+pipeline = VideoPromptWorkflow("episode-01").build_pipeline(
+    "artifact://sha256/" + "a" * 64,
+    ["story-package/episodes/1/scenes/2"],
+    {"framing": "中景", "motion": "缓慢推近", "action": "角色推门进入"},
+    quality={
+        "story_alignment": 0.9,
+        "identity_consistency": 0.9,
+        "motion_quality": 0.9,
+        "continuity": 0.9,
+        "artifact_free": 0.9,
+    },
+)
+```
+
+返回值只是可审计计划。只有全部质量指标达标时 `fine_request` 才非空；调用方必须把它交给可信 Rust capability，不能将其视为已生成媒体。
+
+## 本地模拟执行
+
+集成测试可使用 `ArtifactStore`、`FakeProvider` 和 `TrustedCapabilitySimulator` 模拟完整执行链：
+任务状态轮询、下载校验、预算预留/结算、重试、取消、超时、状态文件恢复，以及确定性的裁剪、
+补段和拼接字节变换。模拟器用于验证编排和失败恢复，不代表真实视频编码、供应商 API 或 AI 质量模型。
+
+## 自托管开源 HTTP 后端
+
+项目提供 `ComfyUIAdapter`，对接自托管 ComfyUI 的本地 HTTP API：提交 API workflow 到
+`POST /prompt`，读取 `GET /history/{prompt_id}`，通过 `GET /view` 下载输出，并使用
+`POST /interrupt` 取消任务。ComfyUI 本身是 GPL-3.0 项目；Wan2.1、LTX-Video 和 CogVideo
+等模型/推理项目可作为本地工作流后端（各自许可证和模型条款必须单独审核）。本仓库不下载
+模型、不启动 GPU 服务，也不声称这些开源项目提供云端免费额度。适配器的本地 fake HTTP
+测试验证了请求、历史、输出引用、下载和取消路径。
+
+`build_video_workflow()` 提供可参数化的 API graph 模板（prompt、负面词、帧数、尺寸、seed、
+输入图片），服务器端 checkpoint 名称需由部署配置替换；模板不会假定 Wan/LTX 自定义节点已安装。
+
+安装测试依赖后，`FFmpegMediaProcessor` 会使用 `imageio-ffmpeg` 携带的 FFmpeg 二进制真实生成
+合成 MP4，并执行裁剪、补段和 concat；测试只验证容器与 artifact 完整性，不把合成色块视频当作
+AI 生成结果。
+
+`rust_bridge.append_generation_request()` 会生成主项目 Rust `media-project-capability-v1`
+所需的 capability envelope；`normalize_gateway_task_status()` 对齐主项目异步 gateway status
+契约并对未知状态/缺失结果 fail-closed。
+
+`DashScopeWanAdapter` 已按 BugleCat 的 `ncx-provider` 实现对齐：默认模型为
+`wan2.1-t2v-turbo`，调用 `/services/aigc/video-generation/video-synthesis`，使用异步
+task polling 和 1–10 秒时长约束。构造器只接受显式传入的 key；密钥不会写日志、prompt 或
+artifact。测试使用本地 fake HTTP server，因此不会产生阿里云费用。BugleCat 当前只验证
+提交与轮询契约，未验证任务取消 endpoint；因此 `cancel()` 明确抛出
+`NotImplementedError`，由 Rust capability 负责持久化取消状态，避免伪造云端取消成功。
+
+`DashScopeWanAdapter.from_environment()` 遵循 BugleCat 的安全回退顺序：
+`DASHSCOPE_WORKSPACE_KEY`/`NANOCODEX_DASHSCOPE_WORKSPACE_KEY` → `DASHSCOPE_API_KEY` →
+`NANOCODEX_VL_API_KEY`。BugleCat 的
+`vl_api_key` 是配置文件字段，不会被本项目直接扫描或打印；安全配置加载后应显式传给构造器。
+
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"
 ```
+
+## Provider adapter contract
+
+场景级约束可通过 `build_scene_control_bundle()` 生成，统一包含相机/人物轨迹、物体所有权、双人因果、遮挡身份、跨镜状态、面部事件和对白时间轴。它用于约束与验收视频翻译，不是人体或面部识别模型本身。
+
+真实检测器可通过 `observations_to_scene_bundle()` 接入同一数据边界：MediaPipe/OpenPose 的带时间戳姿态会被解释为人物根轨迹（可选逐帧相机轨迹），YOLO 物体事件、ByteTrack 遮挡身份、InsightFace 面部事件和 Whisper ASR 会一并生成场景 bundle，并保留 `source`、`confidence` 和样本数。模型安装和权重管理属于外部运行环境；缺少时间戳、根关节或非法来源会 fail-closed。
+
+`VideoPromptWorkflow.build_pipeline(..., observations=..., previous_shot=...)` 会自动生成并把 `scene-control-bundle/v1` 放入粗/精请求；也可以显式传入 `scene_control_bundle` 与 `action_control_bundle`。传入内置经典动作单元时会自动生成确定性动作控制 bundle；场景或动作门禁失败时不会创建精生成请求。
+
+默认 Python 工作流仅生成 provider-neutral intent，不执行网络请求、鉴权、取消、计费或
+artifact 写入。`DashScopeWanAdapter` 和 `ComfyUIAdapter` 是需要显式实例化的协议连接器，
+其本地 fake HTTP 测试不等同于真实云服务验证。受支持的审计路由是 `aliyun/wan`（粗生成）和
+`kling/kling-video`（精生成）。未知路由、状态或错误码均 fail-closed；Rust trusted capability
+负责把 intent 映射到已授权的官方 API。
+契约见 `contracts/media-agent/provider-*.json`，版本遵循 SemVer：同一主版本保持字段兼容，
+破坏性变更递增主版本。
+
+安全边界：仓库不包含模型密钥、真实请求样本、受保护素材或供应商 URL。生产部署必须通过
+外部 secret 管理和价格目录注入凭据，并记录可审计 request ID。

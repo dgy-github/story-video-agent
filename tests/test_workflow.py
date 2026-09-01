@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -7,7 +8,8 @@ import jsonschema
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from story_video_agent import VideoPromptWorkflow
+from story_video_agent import VideoPromptWorkflow, build_scene_control_bundle, generate_action_bundle
+from story_video_agent.action_units import classic_action_unit, FIDELITY_WEIGHTS
 
 
 class VideoWorkflowTests(unittest.TestCase):
@@ -99,3 +101,98 @@ class VideoWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow.build_pipeline("artifact://sha256/" + "a" * 64, ["scene:1"], {},
                                     missing_segments=[{"purpose": "", "duration_seconds": 2}])
+
+    def test_routes_durations_and_types_fail_closed(self):
+        workflow = VideoPromptWorkflow("video-project-1")
+        ref = "artifact://sha256/" + "a" * 64
+        with self.assertRaises(ValueError):
+            workflow.build_pipeline(ref, ["scene:1"], {}, coarse_provider="other")
+        for bad_duration in (True, math.nan, math.inf, 0):
+            with self.assertRaises(ValueError):
+                workflow.build_pipeline(ref, ["scene:1"], {}, coarse_duration_seconds=bad_duration)
+        with self.assertRaises(ValueError):
+            workflow.build_request(ref, ["scene:1"], [])
+
+    def test_invalid_segment_spans_fail_closed(self):
+        workflow = VideoPromptWorkflow("video-project-1")
+        ref = "artifact://sha256/" + "a" * 64
+        for spans in ("scene:1", [""], [1]):
+            with self.assertRaises(ValueError):
+                workflow.build_pipeline(ref, ["scene:1"], {}, missing_segments=[
+                    {"purpose": "补动作", "duration_seconds": 1, "story_spans": spans}
+                ])
+
+    def test_action_unit_gate_blocks_fine_generation(self):
+        video_metrics = {name: .9 for name in ("story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free")}
+        action_metrics = {name: .9 for name in FIDELITY_WEIGHTS}
+        result = VideoPromptWorkflow("p1").build_pipeline(
+            "artifact://sha256/" + "a"*64, ["scene:1"], {}, quality=video_metrics,
+            action_unit=classic_action_unit("turn_and_leave_v1"), action_metrics=action_metrics,
+            action_violations=["mirrored_direction"])
+        self.assertIsNone(result["fine_request"])
+        self.assertEqual(result["stages"][-1]["retry_stage"], "action_translation")
+        self.assertEqual(result["retry_history"], ["action_translation"])
+
+    def test_control_bundles_flow_into_provider_neutral_requests(self):
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
+            interaction_events=[], occlusion_track=[], previous_shot={}, current_shot={},
+            dialogue_events=[], face_events=[],
+        )
+        action = generate_action_bundle("turn_and_leave_v1")
+        metrics = {name: .9 for name in ("story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free")}
+        action_metrics = {name: .9 for name in FIDELITY_WEIGHTS}
+        result = VideoPromptWorkflow("p1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {}, quality=metrics,
+            action_metrics=action_metrics, scene_control_bundle=scene, action_control_bundle=action,
+        )
+        coarse = result["stages"][0]["request"]
+        self.assertEqual(coarse["scene_control_bundle"]["schema"], "scene-control-bundle/v1")
+        self.assertEqual(coarse["action_control_bundle"]["schema"], "action-control-bundle/v1")
+        self.assertIn("action-control-bundle/v1", coarse["prompt"])
+        self.assertIsNotNone(result["fine_request"])
+
+    def test_scene_constraint_or_missing_action_metrics_blocks_fine_generation(self):
+        scene = build_scene_control_bundle(
+            camera=[{"x": 0, "y": 0}], actor=[{"x": 0, "y": 0}], ownership_events=[],
+            interaction_events=[], occlusion_track=[], previous_shot={"facing_direction": "right"},
+            current_shot={"facing_direction": "left"}, dialogue_events=[], face_events=[],
+        )
+        metrics = {name: .9 for name in ("story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free")}
+        result = VideoPromptWorkflow("p1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {}, quality=metrics,
+            scene_control_bundle=scene,
+        )
+        self.assertIsNone(result["fine_request"])
+        self.assertEqual(result["stages"][-1]["retry_stage"], "coarse_generation")
+        result = VideoPromptWorkflow("p1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"], {}, quality=metrics,
+            action_control_bundle=generate_action_bundle("sit_down_v1"),
+        )
+        self.assertIsNone(result["fine_request"])
+        self.assertEqual(result["stages"][-1]["retry_stage"], "action_translation")
+
+    def test_raw_observations_are_converted_and_carried_by_the_pipeline(self):
+        def payload(kind, source, data):
+            return {"schema": f"{kind}-observation/v1", "source": source, "confidence": .9, "data": data}
+        observations = {
+            "pose": payload("pose", "mediapipe", [
+                {"time_seconds": 0, "joints": {"hip_l": [0, 0], "hip_r": [.2, 0]}},
+                {"time_seconds": 1, "joints": {"hip_l": [.3, 0], "hip_r": [.5, 0]}},
+            ]),
+            "objects": payload("object", "yolo", []),
+            "occlusion": payload("occlusion", "bytetrack", []),
+            "face": payload("face", "insightface", []),
+            "asr": payload("asr", "whisper", []),
+        }
+        metrics = {name: .9 for name in ("story_alignment", "identity_consistency", "motion_quality", "continuity", "artifact_free")}
+        result = VideoPromptWorkflow("p1").build_pipeline(
+            "artifact://sha256/" + "a" * 64, ["scene:1"],
+            {"motion": "固定镜头", "facing_direction": "right"},
+            quality=metrics, observations=observations,
+            previous_shot={"facing_direction": "right"},
+        )
+        scene = result["stages"][0]["request"]["scene_control_bundle"]
+        self.assertEqual(scene["observation_provenance"]["asr"]["source"], "whisper")
+        self.assertEqual(scene["camera_actor"]["camera_track"][0]["x"], 0.0)
+        self.assertIsNotNone(result["fine_request"])

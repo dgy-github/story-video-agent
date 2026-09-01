@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/provider-error-v1.json",
+  "title": "Provider-neutral error v1",
+  "type": "object", "additionalProperties": false,
+  "required": ["code", "retryable"],
+  "properties": {"code": {"enum": ["invalid_request", "unauthorized", "rate_limited", "provider_unavailable", "timeout", "cancelled", "unknown"]}, "retryable": {"type": "boolean"}, "message": {"type": "string"}}
+}

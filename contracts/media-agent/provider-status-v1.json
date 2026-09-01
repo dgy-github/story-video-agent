@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/provider-status-v1.json",
+  "title": "Provider-neutral status v1",
+  "type": "object", "additionalProperties": false,
+  "required": ["state"],
+  "properties": {"state": {"enum": ["queued", "running", "succeeded", "failed", "cancelled"]}, "provider_task_id": {"type": "string"}, "artifact_ref": {"type": "string"}, "error": {"$ref": "provider-error-v1.json"}}
+}

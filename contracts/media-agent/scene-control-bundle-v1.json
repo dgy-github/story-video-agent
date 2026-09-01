@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://microcodex.local/schemas/scene-control-bundle-v1.json",
+  "title": "Scene control constraints",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "camera_actor", "ownership", "interaction", "occlusion", "continuity", "dialogue"],
+  "properties": {
+    "schema": {"const": "scene-control-bundle/v1"},
+    "camera_actor": {"type": "object"},
+    "ownership": {"type": "object"},
+    "interaction": {"type": "object"},
+    "occlusion": {"type": "object"},
+    "continuity": {"type": "object"},
+    "dialogue": {"type": "object"},
+    "observation_provenance": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "confidence", "sample_count"],
+        "properties": {
+          "source": {"type": "string", "minLength": 1},
+          "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "sample_count": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  }
+}

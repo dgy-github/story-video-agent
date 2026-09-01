@@ -1,0 +1,12 @@
+# Provider adapter design
+
+适配层只传递 `provider-adapter-v1` intent，并将供应商状态/错误映射为稳定枚举。Python 端不持有凭据、不访问网络；Rust capability 负责真实 API、重试、取消、费用与 artifact。官方字段未在本仓库验证，因此未知状态和路由拒绝处理（fail-closed）。
+
+补充的 `ComfyUIAdapter` 是自托管 HTTP 连接器，不属于云供应商适配器：它只接受显式的
+`base_url`，调用 ComfyUI `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。下载路径拒绝
+目录穿越；输出仍必须交给 capability 的 artifact store。测试使用标准库 fake HTTP server。
+
+`DashScopeWanAdapter` 复用了 BugleCat `DashScopeMediaProvider` 的 Wan 契约（默认
+`wan2.1-t2v-turbo`、`/api/v1`、异步 header、`output.task_id` 和 `output.task_status`）。
+真实 key、费用和生产取消语义仍由主项目 capability 管理；本项目只提供协议 adapter 和
+fake HTTP 证据。

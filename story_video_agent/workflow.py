@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from typing import Any
+import math
 from uuid import uuid4
 
 from .quality import assess_video_quality
+from .action_units import validate_action_unit, assess_action_fidelity
+from .action_generator import generate_action_bundle, validate_action_control_bundle
+from .scene_constraints import assess_scene_control, validate_scene_control_bundle
+from .observations import observations_to_scene_bundle
 
 
 class VideoPromptWorkflow:
@@ -20,31 +25,76 @@ class VideoPromptWorkflow:
         return tuple(self._requests)
 
     def build_request(self, image_artifact_ref: str, story_spans: list[str],
-                      shot: dict[str, Any]) -> dict[str, Any]:
-        return self._append(image_artifact_ref, story_spans, self._compose(shot))
+                      shot: dict[str, Any], *, scene_control_bundle: dict[str, Any] | None = None,
+                      action_control_bundle: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not isinstance(shot, dict):
+            raise ValueError("shot must be an object")
+        controls = self._validate_controls(scene_control_bundle, action_control_bundle)
+        return self._append(image_artifact_ref, story_spans, self._compose(shot, controls), **controls)
 
     def build_pipeline(self, image_artifact_ref: str, story_spans: list[str],
                        shot: dict[str, Any], *, coarse_duration_seconds: int = 5,
                        crop_start_seconds: int = 0, crop_end_seconds: int | None = None,
                        missing_segments: list[dict[str, Any]] | None = None,
                        quality: dict[str, Any] | None = None,
+                       action_unit: dict[str, Any] | None = None,
+                       action_metrics: dict[str, Any] | None = None,
+                       action_violations: list[str] | None = None,
+                       scene_control_bundle: dict[str, Any] | None = None,
+                       action_control_bundle: dict[str, Any] | None = None,
+                       observations: dict[str, dict[str, Any]] | None = None,
+                       previous_shot: dict[str, Any] | None = None,
                        coarse_provider: str = "aliyun",
                        coarse_model: str = "wan",
                        fine_provider: str = "kling",
                        fine_model: str = "kling-video") -> dict[str, Any]:
+        if not isinstance(shot, dict):
+            raise ValueError("shot must be an object")
+        if observations is not None:
+            if scene_control_bundle is not None or not isinstance(observations, dict):
+                raise ValueError("provide either observations or scene_control_bundle")
+            required = {"pose", "objects", "occlusion", "face", "asr"}
+            if set(observations) != required:
+                raise ValueError("observations must contain pose, objects, occlusion, face and asr")
+            scene_control_bundle = observations_to_scene_bundle(**observations,
+                                                                 previous_shot=previous_shot or {},
+                                                                 current_shot=shot)
+        controls = self._validate_controls(scene_control_bundle, action_control_bundle)
+        if action_control_bundle is None and action_unit is not None:
+            action_id = action_unit.get("action_id") if isinstance(action_unit, dict) else None
+            if isinstance(action_id, str):
+                try:
+                    action_control_bundle = generate_action_bundle(action_id)
+                except ValueError:
+                    # Custom units remain valid quality-gate inputs; only the
+                    # built-in library has a deterministic skeleton generator.
+                    pass
+            controls = self._validate_controls(scene_control_bundle, action_control_bundle)
+        if action_control_bundle is not None:
+            bundled_unit = action_control_bundle.get("action_unit")
+            validate_action_unit(bundled_unit)
+            if action_unit is not None and action_unit != bundled_unit:
+                raise ValueError("action unit conflicts with action control bundle")
+            action_unit = bundled_unit
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         self._validate_route(coarse_provider, coarse_model)
         self._validate_route(fine_provider, fine_model)
-        if coarse_duration_seconds < 1 or crop_start_seconds < 0:
+        if (not isinstance(coarse_duration_seconds, (int, float)) or isinstance(coarse_duration_seconds, bool)
+                or not math.isfinite(coarse_duration_seconds)
+                or not isinstance(crop_start_seconds, (int, float)) or isinstance(crop_start_seconds, bool)
+                or not math.isfinite(crop_start_seconds)
+                or coarse_duration_seconds < 1 or crop_start_seconds < 0):
             raise ValueError("invalid coarse duration or crop start")
-        crop_end = crop_end_seconds or coarse_duration_seconds
-        if crop_end <= crop_start_seconds or crop_end > coarse_duration_seconds:
+        crop_end = coarse_duration_seconds if crop_end_seconds is None else crop_end_seconds
+        if (not isinstance(crop_end, (int, float)) or isinstance(crop_end, bool)
+                or not math.isfinite(crop_end)
+                or crop_end <= crop_start_seconds or crop_end > coarse_duration_seconds):
             raise ValueError("crop range must be inside coarse duration")
         supplements = self._validate_missing_segments(missing_segments or [])
         coarse_request = self._append(image_artifact_ref, story_spans,
-                                      self._compose({**shot, "duration_seconds": coarse_duration_seconds}),
-                                      "coarse")
+                                      self._compose({**shot, "duration_seconds": coarse_duration_seconds}, controls),
+                                      "coarse", **controls)
         coarse = {"stage": "coarse_generation", "provider": coarse_provider,
                   "model": coarse_model, "request": coarse_request}
         crop = {"stage": "crop", "source_request_id": coarse_request["request_id"],
@@ -53,24 +103,48 @@ class VideoPromptWorkflow:
                       "segments": supplements}
         assessment = {"stage": "quality_assessment", **assess_video_quality(quality),
                       "source_request_id": coarse_request["request_id"]}
+        if scene_control_bundle is not None:
+            scene_assessment = assess_scene_control(scene_control_bundle)
+            assessment["scene_control"] = scene_assessment
+            if not scene_assessment["passed"]:
+                assessment["passed"] = False
+                assessment["failures"].append({"metric": "scene_control",
+                                               "reason": ",".join(scene_assessment["failed_groups"])})
+                self._set_earliest_retry_stage(assessment, scene_assessment["retry_stage"])
+        if action_unit is not None:
+            validate_action_unit(action_unit)
+            action_assessment = assess_action_fidelity(action_metrics, action_violations)
+            assessment["action_fidelity"] = action_assessment
+            if not action_assessment["passed"]:
+                assessment["passed"] = False
+                assessment["failures"].append({"metric": "action_fidelity", "reason": action_assessment["retry_reason"]})
+                self._set_earliest_retry_stage(assessment, "action_translation")
         fine = None
         if assessment["passed"]:
             fine_request = self._append(image_artifact_ref, story_spans,
-                                        self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}),
-                                        "fine")
+                                        self._compose({**shot, "duration_seconds": crop_end - crop_start_seconds}, controls),
+                                        "fine", **controls)
             fine = {"stage": "fine_generation", "provider": fine_provider,
                     "model": fine_model, "source_request_id": coarse_request["request_id"],
                     "request": fine_request}
-        return {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
-                "stages": [coarse, crop, supplement, assessment], "fine_request": fine}
+        result = {"schema": "video-generation-pipeline/v1", "project_id": self.project_id,
+                  "stages": [coarse, crop, supplement, assessment], "fine_request": fine,
+                  "retry_history": ([assessment["retry_stage"]] if assessment["retry_stage"] else [])}
+        if scene_control_bundle is not None:
+            result["scene_control_bundle"] = scene_control_bundle
+        if action_control_bundle is not None:
+            result["action_control_bundle"] = action_control_bundle
+        return result
 
     @staticmethod
     def _validate_route(provider: str, model: str) -> None:
-        if not provider.strip() or not model.strip() or len(provider) > 64 or len(model) > 128:
+        supported = {"aliyun": {"wan"}, "kling": {"kling-video"}}
+        if (not isinstance(provider, str) or not isinstance(model, str)
+                or provider not in supported or model not in supported[provider]):
             raise ValueError("provider route is invalid")
 
-    @staticmethod
-    def _validate_missing_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    @classmethod
+    def _validate_missing_segments(cls, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Normalize supplement intents without pretending to render media."""
         normalized = []
         for index, segment in enumerate(segments):
@@ -84,12 +158,19 @@ class VideoPromptWorkflow:
                 raise ValueError("supplement duration must be between 0 and 30 seconds")
             normalized.append({"segment_id": str(segment.get("segment_id", f"supplement_{index + 1}")),
                                "purpose": purpose, "duration_seconds": float(duration),
-                               "story_spans": list(segment.get("story_spans", [])),
+                               "story_spans": cls._validate_segment_spans(segment.get("story_spans", [])),
                                "acceptance": str(segment.get("acceptance", "动作连续且无视觉伪影"))})
         return normalized
 
+    @staticmethod
+    def _validate_segment_spans(spans: Any) -> list[str]:
+        if not isinstance(spans, list) or any(not isinstance(span, str) or not span.strip() for span in spans):
+            raise ValueError("segment story_spans must be a list of non-blank strings")
+        return list(spans)
+
     def _append(self, image_artifact_ref: str, story_spans: list[str], prompt: str,
-                generation_tier: str | None = None):
+                generation_tier: str | None = None, *, scene_control_bundle=None,
+                action_control_bundle=None):
         self._validate_ref(image_artifact_ref)
         self._validate_spans(story_spans)
         request = {"schema": "video-generation-request/v1", "project_id": self.project_id,
@@ -98,6 +179,10 @@ class VideoPromptWorkflow:
                    "request_id": f"vid_{uuid4().hex}"}
         if generation_tier is not None:
             request["generation_tier"] = generation_tier
+        if scene_control_bundle is not None:
+            request["scene_control_bundle"] = dict(scene_control_bundle)
+        if action_control_bundle is not None:
+            request["action_control_bundle"] = dict(action_control_bundle)
         self._requests.append(request)
         return dict(request)
 
@@ -115,11 +200,34 @@ class VideoPromptWorkflow:
             raise ValueError("image_artifact_ref digest must be lowercase hexadecimal")
 
     @staticmethod
-    def _compose(shot: dict[str, Any]) -> str:
+    def _compose(shot: dict[str, Any], controls: dict[str, Any] | None = None) -> str:
+        control_text = ""
+        if controls and controls.get("scene_control_bundle"):
+            control_text += "；严格遵守 scene-control-bundle/v1 中的相机/人物、接触所有权、遮挡身份、连续性和对白约束"
+        if controls and controls.get("action_control_bundle"):
+            control_text += "；严格遵守 action-control-bundle/v1 的关键帧、轨迹、阶段和硬约束"
         return (f"基于输入定帧；景别：{shot.get('framing', '中近景')}；"
                 f"镜头运动：{shot.get('motion', '缓慢推近')}；"
                 f"时长 {shot.get('duration_seconds', 5)} 秒；"
                 f"动作：{shot.get('action', '人物完成一个有因果意义的动作')}；"
                 f"情绪变化：{shot.get('emotion', '情绪自然递进')}；"
                 f"衔接：{shot.get('continuity', '保持人物身份、服装和光线连续')}；"
-                f"负面约束：{shot.get('negative', '无闪烁、无跳帧、无肢体畸变、无文字水印')}。")
+                f"负面约束：{shot.get('negative', '无闪烁、无跳帧、无肢体畸变、无文字水印')}。{control_text}")
+
+    @staticmethod
+    def _validate_controls(scene_control_bundle, action_control_bundle):
+        result = {}
+        if scene_control_bundle is not None:
+            result["scene_control_bundle"] = validate_scene_control_bundle(scene_control_bundle)
+        if action_control_bundle is not None:
+            result["action_control_bundle"] = validate_action_control_bundle(action_control_bundle)
+        return result
+
+    @staticmethod
+    def _set_earliest_retry_stage(assessment: dict[str, Any], candidate: str | None) -> None:
+        if candidate is None:
+            return
+        order = {"coarse_generation": 0, "crop": 1, "supplement": 2, "action_translation": 3}
+        current = assessment.get("retry_stage")
+        if current is None or order[candidate] < order[current]:
+            assessment["retry_stage"] = candidate

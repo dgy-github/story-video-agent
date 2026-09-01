@@ -1,10 +1,20 @@
 [project]
 name = "microcodex-story-video-agent"
 version = "0.1.0a1"
+description = "Provider-neutral, auditable story-to-video planning contracts"
+readme = "README.md"
 requires-python = ">=3.11"
+license = {text = "Proprietary"}
+authors = [{name = "MicroCodex"}]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 
 [project.optional-dependencies]
-test = ["jsonschema==4.26.0"]
+test = ["jsonschema==4.26.0", "imageio-ffmpeg==0.6.0"]
 
 [tool.setuptools.packages.find]
 include = ["story_video_agent*"]
