@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-from typing import Any, Iterator
+import time
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from .artifact_lineage import (
@@ -196,18 +197,49 @@ class TrustedCapabilitySimulator:
         "max_retries": 0,
         "timeout_polls": 1,
     }
+    # Scheduling is intentionally a separate durable policy.  ``poll()`` stays
+    # an explicit/force operation for compatibility; callers that need a
+    # non-blocking worker loop use ``poll_if_due()``.  Zero defaults preserve
+    # the historical immediate simulator behavior while allowing tests and
+    # future workers to opt into durable intervals/backoff.
+    DEFAULT_SCHEDULING_POLICY = {
+        "poll_interval_ms": 0,
+        "retry_backoff_base_ms": 0,
+        "retry_backoff_cap_ms": 0,
+    }
+    _SCHEDULING_POLICY_MINIMUMS = {
+        "poll_interval_ms": 0,
+        "retry_backoff_base_ms": 0,
+        "retry_backoff_cap_ms": 0,
+    }
 
     def __init__(self, state_path: Path, store: ArtifactStore, provider: FakeProvider,
                  *, budget_fen: int | None = None, price_fen: int | None = None,
-                 max_retries: int | None = None, timeout_polls: int | None = None) -> None:
+                 max_retries: int | None = None, timeout_polls: int | None = None,
+                 poll_interval_ms: int | None = None,
+                 retry_backoff_base_ms: int | None = None,
+                 retry_backoff_cap_ms: int | None = None,
+                 clock_ms: Callable[[], int] | None = None) -> None:
         self.state_path = Path(state_path)
         self.store = store
         self.provider = provider
+        if clock_ms is not None and not callable(clock_ms):
+            raise ValueError("clock_ms must be callable")
+        self._clock_ms = clock_ms if clock_ms is not None else self._default_clock_ms
+        # Validate the injected clock before loading or migrating a persisted
+        # snapshot.  A bad clock must not let constructor-time compatibility
+        # migration rewrite state and only fail later at the first submit.
+        self._now_ms()
         requested_policy = self._validate_requested_execution_policy({
             "budget_fen": budget_fen,
             "price_fen": price_fen,
             "max_retries": max_retries,
             "timeout_polls": timeout_polls,
+        })
+        requested_scheduling_policy = self._validate_requested_scheduling_policy({
+            "poll_interval_ms": poll_interval_ms,
+            "retry_backoff_base_ms": retry_backoff_base_ms,
+            "retry_backoff_cap_ms": retry_backoff_cap_ms,
         })
         self._state_fingerprint: str | None = None
         self.state = self._load()
@@ -217,14 +249,23 @@ class TrustedCapabilitySimulator:
         # Retired timeout records no longer own a reservation. Normalize them
         # before deriving a one-time policy price from any live legacy task.
         policy_migrated = self._bind_execution_policy(requested_policy)
+        scheduling_policy_migrated = self._bind_scheduling_policy(
+            requested_scheduling_policy,
+        )
         migrated_submission_state = self._migrate_legacy_submission_states()
+        migrated_schedule = self._migrate_legacy_schedule_fields(
+            allow_legacy_live_fields=scheduling_policy_migrated,
+        )
         self._validate_state_budget_totals()
+        self._validate_scheduling_state()
         # Do not create an empty state file merely by constructing a simulator.
         # Its policy is still included in the first snapshot that is actually
         # persisted.  Existing state files, including legacy task-only files,
         # are upgraded immediately so a later process cannot choose a new
         # budget/retry policy for their outstanding work.
-        if state_was_persisted and (normalized or policy_migrated or migrated or migrated_submission_state):
+        if state_was_persisted and (
+                normalized or policy_migrated or scheduling_policy_migrated or migrated
+                or migrated_submission_state or migrated_schedule):
             self._save()
 
     def get_run_checkpoint(self, run_id: str) -> dict[str, Any] | None:
@@ -406,6 +447,7 @@ class TrustedCapabilitySimulator:
                 return dict(self._dispatch_pending_task(existing))
         if self.state["reserved_fen"] + self.state["spent_fen"] + self.price_fen > self.budget_fen:
             raise RuntimeError("budget_exceeded")
+        now_ms = self._now_ms()
         task = {"request_id": request_id, "state": "queued", "poll_count": 0,
                 "retry_count": 0, "reserved_fen": self.price_fen, "artifact_ref": None,
                 "request_fingerprint": request_fingerprint,
@@ -413,6 +455,7 @@ class TrustedCapabilitySimulator:
                 "idempotency_key_fingerprint": idempotency_fingerprint,
                 "submission_state": "pending",
                 "cancel_requested": False,
+                "next_poll_at_epoch_ms": now_ms,
                 "events": ["submission_intent"]}
         self.state["tasks"][request_id] = task
         self.state["reserved_fen"] += self.price_fen
@@ -424,51 +467,168 @@ class TrustedCapabilitySimulator:
         return dict(self._dispatch_pending_task(task))
 
     def poll(self, request_id: str) -> dict[str, Any]:
-        # A poll is also a provider side effect: two workers must not poll and
-        # then race a cancellation/result write.  The simulator intentionally
-        # holds its local single-writer fence through this boundary; the
-        # production Rust capability should use a transactional lease/outbox
-        # instead of holding a database lock across network I/O.
+        """Force one immediate provider poll, preserving legacy semantics."""
+
         with self._state_write_lock():
             self._ensure_state_current_locked()
+            result = self._poll_locked(request_id, respect_schedule=False)
+            assert result is not None
+            return result
+
+    def next_poll(self, request_id: str) -> int | None:
+        """Return the durable wake-up time for a task without provider I/O.
+
+        This is an observation, not a worker lease. Callers must still use
+        ``poll_if_due`` to perform the due check and provider operation under
+        the simulator's single-writer fence.
+        """
+
+        with self._state_write_lock():
+            self._ensure_state_current_locked()
+            self._validate_scheduling_policy_state()
+            self._validate_scheduling_state()
+            task = self._task(request_id)
+            if task["state"] in self.TERMINAL:
+                return None
+            due = task.get("next_poll_at_epoch_ms", 0)
+            self._validate_poll_timestamp(due, terminal=False)
+            return due
+
+    def poll_if_due(self, request_id: str) -> dict[str, Any] | None:
+        """Poll at most once when the persisted wake-up time has arrived.
+
+        An early call returns ``None`` without changing the state or touching
+        the provider. ``poll`` remains available for explicit/manual forcing;
+        scheduler workers should use this method and arrange their own wake-up
+        loop instead of sleeping while holding the state lock.
+        """
+
+        with self._state_write_lock():
+            self._ensure_state_current_locked()
+            self._validate_scheduling_policy_state()
+            self._validate_scheduling_state()
             task = self._task(request_id)
             if task["state"] in self.TERMINAL:
                 return dict(task)
-            if task.get("submission_state") == "pending":
-                task = self._dispatch_pending_task_locked(request_id)
-            task["poll_count"] += 1
-            # Persist the attempt before crossing the provider boundary.  A
-            # poll transport error has an unknown provider outcome; after
-            # restart it must still consume one bounded poll attempt.
-            self._save_locked()
-            if task["poll_count"] > self.timeout_polls:
-                self._finish_timeout(task, lock_held=True)
-                return dict(task)
+            now_ms = self._now_ms()
+            due = task.get("next_poll_at_epoch_ms", 0)
+            self._validate_poll_timestamp(due, terminal=False)
+            if due > now_ms:
+                return None
+            return self._poll_locked(
+                request_id, respect_schedule=True, now_ms=now_ms,
+            )
+
+    def _poll_locked(
+        self, request_id: str, *, respect_schedule: bool,
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Run one poll while the caller owns the state write lock."""
+
+        task = self._task(request_id)
+        # Validate the durable scheduling fields even for forced ``poll()``.
+        # Force mode bypasses the due comparison, not integrity checks; it
+        # must never turn a malformed timestamp into a silently repaired one.
+        self._validate_scheduling_policy_state()
+        self._validate_scheduling_state()
+        if task["state"] in self.TERMINAL:
+            return dict(task)
+        # A durable cancellation intent fences both forced and due-aware poll
+        # paths until ``cancel()`` successfully reconciles the provider.  Do
+        # not let a failed cancel transport race into a success/charge.
+        if task.get("cancel_requested"):
+            raise RuntimeError("simulator task has a pending cancellation intent")
+        if now_ms is None:
+            now_ms = self._now_ms()
+        if respect_schedule:
+            due = task.get("next_poll_at_epoch_ms", 0)
+            self._validate_poll_timestamp(due, terminal=False)
+            if due > now_ms:
+                return None
+        if task.get("submission_state") == "pending":
+            task = self._dispatch_pending_task_locked(request_id)
+            # A reconciliation create can itself take time.  Refresh the
+            # timestamp before reserving the next poll window so a scheduler
+            # never bases the post-create poll due on an already stale due
+            # check from before the provider call.
+            now_ms = self._schedule_now(now_ms)
+        task["poll_count"] += 1
+        # Persist the attempt and a provisional next wake-up before crossing
+        # the provider boundary. If execution stops at this boundary, recovery
+        # still retains the consumed attempt; an ordinary transport exception
+        # below refreshes this due time from when the call actually returned.
+        task["next_poll_at_epoch_ms"] = self._next_poll_at(now_ms)
+        self._save_locked()
+        if task["poll_count"] > self.timeout_polls:
+            self._finish_timeout(task, lock_held=True)
+            return dict(task)
+        try:
             response = self.provider.poll(request_id)
             state = response.get("state")
-            if state in {"queued", "running"}:
-                task["state"] = state
-                task["events"].append(state)
-            elif state == "succeeded":
-                try:
-                    content = base64.b64decode(response["content"], validate=True)
-                except Exception as exc:
-                    self._retry_or_fail(
-                        task, f"invalid_download:{exc.__class__.__name__}", lock_held=True,
-                    )
-                else:
-                    task["artifact_ref"] = self.store.put(content)
-                    self._finish(task, "succeeded", charge=True, lock_held=True)
-            elif state == "cancelled":
-                self._finish(task, "cancelled", charge=False, lock_held=True)
-            elif state in {"transient_error", "failed"}:
+        except Exception:
+            # The provider outcome is unknown, so do not increment retry_count
+            # or manufacture a terminal result.  The call did return locally,
+            # however, so schedule from that completion time rather than from
+            # its potentially stale start time.  Do not catch BaseException:
+            # process-stop tests intentionally preserve the pre-I/O snapshot.
+            task["next_poll_at_epoch_ms"] = self._next_poll_at(
+                self._schedule_now(now_ms)
+            )
+            self._save_locked()
+            raise
+        completed_now = self._schedule_now(now_ms)
+        if state in {"queued", "running"}:
+            task["state"] = state
+            task["next_poll_at_epoch_ms"] = self._next_poll_at(completed_now)
+            task["events"].append(state)
+        elif state == "succeeded":
+            try:
+                content = base64.b64decode(response["content"], validate=True)
+            except Exception as exc:
                 self._retry_or_fail(
-                    task, str(response.get("error", state)), lock_held=True,
+                    task, f"invalid_download:{exc.__class__.__name__}",
+                    now_ms=completed_now, lock_held=True,
                 )
             else:
-                self._retry_or_fail(task, "unknown_provider_state", lock_held=True)
-            self._save_locked()
-            return dict(task)
+                task["artifact_ref"] = self.store.put(content)
+                self._finish(task, "succeeded", charge=True, lock_held=True)
+        elif state == "cancelled":
+            self._finish(task, "cancelled", charge=False, lock_held=True)
+        elif state in {"transient_error", "failed"}:
+            self._retry_or_fail(
+                task, str(response.get("error", state)),
+                now_ms=completed_now, lock_held=True,
+            )
+        else:
+            self._retry_or_fail(
+                task, "unknown_provider_state", now_ms=completed_now, lock_held=True,
+            )
+        self._save_locked()
+        return dict(task)
+
+    def _next_poll_at(self, now_ms: int) -> int:
+        return now_ms + self.poll_interval_ms
+
+    def _schedule_now(self, started_ms: int) -> int:
+        """Use completion time without allowing a wall-clock rollback to
+        shorten the already persisted provisional delay."""
+
+        return max(started_ms, self._now_ms())
+
+    def _retry_or_fail(self, task: dict[str, Any], error: str, *,
+                       now_ms: int | None = None,
+                       lock_held: bool = False) -> None:
+        if now_ms is None:
+            now_ms = self._now_ms()
+        task["events"].append(f"error:{error}")
+        if task["retry_count"] < self.max_retries:
+            task["retry_count"] += 1
+            task["state"] = "queued"
+            task["next_poll_at_epoch_ms"] = now_ms + self._retry_delay_ms(task["retry_count"])
+            task["events"].append(f"retry:{task['retry_count']}")
+        else:
+            task["error"] = error
+            self._finish(task, "failed", charge=False, lock_held=lock_held)
 
     def cancel(self, request_id: str) -> dict[str, Any]:
         # Keep the local state lock across the provider cancellation call.  In
@@ -476,6 +636,8 @@ class TrustedCapabilitySimulator:
         # cannot observe a pending task and create it after cancellation.
         with self._state_write_lock():
             self._ensure_state_current_locked()
+            self._validate_scheduling_policy_state()
+            self._validate_scheduling_state()
             task = self._task(request_id)
             if task["state"] not in self.TERMINAL:
                 if not task.get("cancel_requested"):
@@ -485,17 +647,6 @@ class TrustedCapabilitySimulator:
                 self.provider.cancel(request_id)
                 self._finish(task, "cancelled", charge=False, lock_held=True)
             return dict(task)
-
-    def _retry_or_fail(self, task: dict[str, Any], error: str, *,
-                       lock_held: bool = False) -> None:
-        task["events"].append(f"error:{error}")
-        if task["retry_count"] < self.max_retries:
-            task["retry_count"] += 1
-            task["state"] = "queued"
-            task["events"].append(f"retry:{task['retry_count']}")
-        else:
-            task["error"] = error
-            self._finish(task, "failed", charge=False, lock_held=lock_held)
 
     def _finish_timeout(self, task: dict[str, Any], *, lock_held: bool = False) -> None:
         """Record timeout using the v1-compatible failed status and reason."""
@@ -511,6 +662,10 @@ class TrustedCapabilitySimulator:
                 self.state["spent_fen"] += task["reserved_fen"]
         task["reserved_fen"] = 0
         task["state"] = state
+        # Terminal tasks must never be re-enqueued after a restart.  Old
+        # terminal snapshots may omit this simulator-only field, but all new
+        # terminal transitions explicitly clear it.
+        task["next_poll_at_epoch_ms"] = None
         task["events"].append(state)
         if lock_held:
             self._save_locked()
@@ -554,6 +709,131 @@ class TrustedCapabilitySimulator:
             field: cls._validate_execution_policy_value(field, value[field])
             for field in cls.DEFAULT_EXECUTION_POLICY
         }
+
+    @classmethod
+    def _validate_requested_scheduling_policy(
+        cls, values: dict[str, Any],
+    ) -> dict[str, int]:
+        """Validate only explicitly supplied scheduler policy overrides."""
+
+        requested: dict[str, int] = {}
+        for field, value in values.items():
+            if value is not None:
+                requested[field] = cls._validate_scheduling_policy_value(field, value)
+        return requested
+
+    @classmethod
+    def _validate_scheduling_policy_value(cls, field: str, value: Any) -> int:
+        if field not in cls.DEFAULT_SCHEDULING_POLICY:
+            raise ValueError("unsupported simulator scheduling policy field")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"scheduling policy {field} must be a non-boolean integer")
+        if value < cls._SCHEDULING_POLICY_MINIMUMS[field]:
+            raise ValueError(
+                f"scheduling policy {field} must be at least "
+                f"{cls._SCHEDULING_POLICY_MINIMUMS[field]}"
+            )
+        return value
+
+    @classmethod
+    def _validate_scheduling_policy(cls, value: Any) -> dict[str, int]:
+        if (not isinstance(value, dict)
+                or set(value) != set(cls.DEFAULT_SCHEDULING_POLICY)):
+            raise ValueError("simulator scheduling_policy has invalid fields")
+        policy = {
+            field: cls._validate_scheduling_policy_value(field, value[field])
+            for field in cls.DEFAULT_SCHEDULING_POLICY
+        }
+        if policy["retry_backoff_cap_ms"] < policy["retry_backoff_base_ms"]:
+            raise ValueError(
+                "scheduling policy retry_backoff_cap_ms must be at least base_ms"
+            )
+        return policy
+
+    def _bind_scheduling_policy(self, requested: dict[str, int]) -> bool:
+        """Bind scheduler settings to the durable snapshot exactly once."""
+
+        if "scheduling_policy" not in self.state:
+            # A scheduler-aware task proves that this snapshot was already
+            # written by a newer format.  Rebinding a missing policy in that
+            # case could silently replace a deleted/tampered policy with
+            # caller defaults, so only truly pre-scheduler task-only states
+            # are eligible for the compatibility migration below.
+            if any(
+                    isinstance(task, dict)
+                    and "next_poll_at_epoch_ms" in task
+                    for task in self.state["tasks"].values()
+            ):
+                raise ValueError(
+                    "simulator scheduling_policy is required for scheduled tasks"
+                )
+            policy = {
+                field: requested.get(field, default)
+                for field, default in self.DEFAULT_SCHEDULING_POLICY.items()
+            }
+            # A base without an explicit cap is a useful fixed-delay shorthand;
+            # never infer this for an already persisted policy.
+            if ("retry_backoff_base_ms" in requested
+                    and "retry_backoff_cap_ms" not in requested):
+                policy["retry_backoff_cap_ms"] = requested["retry_backoff_base_ms"]
+            policy = self._validate_scheduling_policy(policy)
+            self.state["scheduling_policy"] = policy
+            migrated = True
+        else:
+            policy = self._validate_scheduling_policy(self.state["scheduling_policy"])
+            conflicts = [
+                field for field, requested_value in requested.items()
+                if requested_value != policy[field]
+            ]
+            if conflicts:
+                raise ValueError(
+                    "scheduling policy conflicts with persisted state: "
+                    + ", ".join(sorted(conflicts))
+                )
+            migrated = False
+
+        self.poll_interval_ms = policy["poll_interval_ms"]
+        self.retry_backoff_base_ms = policy["retry_backoff_base_ms"]
+        self.retry_backoff_cap_ms = policy["retry_backoff_cap_ms"]
+        return migrated
+
+    def _validate_scheduling_policy_state(self) -> None:
+        """Ensure the in-memory policy still matches the bound snapshot."""
+
+        policy = self._validate_scheduling_policy(self.state.get("scheduling_policy"))
+        bound = {
+            "poll_interval_ms": self.poll_interval_ms,
+            "retry_backoff_base_ms": self.retry_backoff_base_ms,
+            "retry_backoff_cap_ms": self.retry_backoff_cap_ms,
+        }
+        if policy != bound:
+            raise ValueError("simulator scheduling_policy changed after binding")
+
+    @staticmethod
+    def _default_clock_ms() -> int:
+        return time.time_ns() // 1_000_000
+
+    def _now_ms(self) -> int:
+        value = self._clock_ms()
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("clock_ms must return a non-negative integer")
+        return value
+
+    def _retry_delay_ms(self, retry_count: int) -> int:
+        """Calculate bounded deterministic exponential retry delay."""
+
+        if retry_count <= 0 or self.retry_backoff_base_ms == 0:
+            return 0
+        cap = self.retry_backoff_cap_ms
+        base = self.retry_backoff_base_ms
+        if base >= cap:
+            return cap
+        doublings = retry_count - 1
+        # Once the shift could exceed the cap, avoid constructing a huge int
+        # from potentially corrupted persisted retry counters.
+        if doublings >= cap.bit_length():
+            return cap
+        return min(base << doublings, cap)
 
     def _bind_execution_policy(self, requested: dict[str, int]) -> bool:
         """Bind constructor settings to durable state without silent overrides.
@@ -712,6 +992,8 @@ class TrustedCapabilitySimulator:
 
     def _dispatch_pending_task_locked(self, request_id: str) -> dict[str, Any]:
         self._ensure_state_current_locked()
+        self._validate_scheduling_policy_state()
+        self._validate_scheduling_state()
         task = self._task(request_id)
         if task["state"] in self.TERMINAL:
             return task
@@ -722,8 +1004,31 @@ class TrustedCapabilitySimulator:
             raise ValueError("simulator task has invalid submission_state")
         if task.get("cancel_requested"):
             raise RuntimeError("simulator task has a pending cancellation intent")
-        self.provider.create(task["request_id"])
+        started_ms = self._now_ms()
+        # A create call is itself an external side-effect boundary.  Publish a
+        # provisional due before crossing it so recovery has a best-effort
+        # delay after a slow/ambiguous create. A production lease/outbox is
+        # still required to cover an unbounded process-stop window.
+        task["next_poll_at_epoch_ms"] = self._next_poll_at(started_ms)
+        self._save_locked()
+        try:
+            self.provider.create(task["request_id"])
+        except Exception:
+            # Submission remains an unknown provider outcome. Keep the intent
+            # pending, but give scheduler-driven reconciliation a fresh delay
+            # after an ordinary local return. BaseException deliberately keeps
+            # the pre-call snapshot for process-stop recovery tests.
+            task["next_poll_at_epoch_ms"] = self._next_poll_at(
+                self._schedule_now(started_ms)
+            )
+            self._save_locked()
+            raise
         task["submission_state"] = "submitted"
+        # The first provider poll remains immediately eligible after a
+        # successful create; subsequent queued/running responses apply the
+        # configured interval.  Anchor this to create completion so a slow
+        # submission does not leave a stale past due in the snapshot.
+        task["next_poll_at_epoch_ms"] = self._schedule_now(started_ms)
         task["events"].append("submitted")
         self._save_locked()
         return task
@@ -888,6 +1193,66 @@ class TrustedCapabilitySimulator:
                 raise ValueError("simulator task cancel_requested must be boolean")
         return changed
 
+    def _migrate_legacy_schedule_fields(self, *, allow_legacy_live_fields: bool) -> bool:
+        """Give old live tasks an immediately-due scheduler field.
+
+        A missing timestamp on a live legacy task is safe to interpret as
+        ``0``: it preserves the former immediate-poll behavior. Terminal old
+        records may omit the field because they can never be polled again.
+        Once a snapshot declares a scheduling policy, however, a live task
+        without its due time could be a partial write or tampering; reject it
+        instead of silently scheduling work immediately.
+        """
+
+        changed = False
+        field = "next_poll_at_epoch_ms"
+        for task in self.state["tasks"].values():
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            if task.get("state") in self.TERMINAL:
+                if field in task:
+                    self._validate_poll_timestamp(task[field], terminal=True)
+                continue
+            if field not in task:
+                if not allow_legacy_live_fields:
+                    raise ValueError(
+                        "simulator live task next_poll_at_epoch_ms is required"
+                    )
+                task[field] = 0
+                changed = True
+            else:
+                self._validate_poll_timestamp(task[field], terminal=False)
+        return changed
+
+    @staticmethod
+    def _validate_poll_timestamp(value: Any, *, terminal: bool) -> None:
+        if terminal:
+            if value is not None:
+                raise ValueError(
+                    "simulator terminal task next_poll_at_epoch_ms must be null"
+                )
+            return
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                "simulator live task next_poll_at_epoch_ms must be a non-negative integer"
+            )
+
+    def _validate_scheduling_state(self) -> None:
+        """Validate durable task timestamps before reads, I/O, or writes."""
+
+        field = "next_poll_at_epoch_ms"
+        for task in self.state["tasks"].values():
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            terminal = task.get("state") in self.TERMINAL
+            if field not in task:
+                if terminal:
+                    continue
+                raise ValueError(
+                    "simulator live task next_poll_at_epoch_ms is required"
+                )
+            self._validate_poll_timestamp(task[field], terminal=terminal)
+
     def _migrate_legacy_timeout_tasks(self) -> bool:
         """Normalize pre-v1-compatible ``timed_out`` records during recovery."""
         changed = False
@@ -941,7 +1306,9 @@ class TrustedCapabilitySimulator:
             raise ConcurrentStateUpdateError(
                 "simulator state changed; recreate or retry from the current state"
             )
+        self._validate_scheduling_policy_state()
         self._validate_state_budget_totals()
+        self._validate_scheduling_state()
         encoded = json.dumps(self.state, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._write_state_atomically(encoded)
         self._state_fingerprint = hashlib.sha256(encoded).hexdigest()

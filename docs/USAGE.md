@@ -286,10 +286,52 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 - 首次实际持久化的 state 固定 `execution_policy`：`budget_fen`、`price_fen`、`max_retries` 和
   `timeout_polls`。恢复时未传参数会重用它；显式冲突、非法数值或已超过该预算的 state 均在 provider
   I/O 前拒绝。恢复会重新汇总 task 的 `reserved_fen`（旧终态 task 缺失该字段视为零），并要求精确等于
-  顶层 `reserved_fen`；不一致会拒绝且不改写原 state，不会由程序猜测性修复。缺少字段的旧 state
-  只按首次恢复时给定值（其余使用默认值）迁移一次。未终态 task 还必须恰好预留持久化单价，终态
-  task 必须为零；缺失预留字段仅对旧终态记录兼容。若旧 state 存在 live task，唯一历史预留额会
-  固定首次单价；显式不同价格或多个历史价格会在 I/O 前拒绝，避免静默重定价。
+   顶层 `reserved_fen`；不一致会拒绝且不改写原 state，不会由程序猜测性修复。缺少字段的旧 state
+   只按首次恢复时给定值（其余使用默认值）迁移一次。未终态 task 还必须恰好预留持久化单价，终态
+   task 必须为零；缺失预留字段仅对旧终态记录兼容。若旧 state 存在 live task，唯一历史预留额会
+   固定首次单价；显式不同价格或多个历史价格会在 I/O 前拒绝，避免静默重定价。
+
+### 非阻塞轮询与 durable due time（仅本地 simulator）
+
+`TrustedCapabilitySimulator` 的轮询节奏可通过构造参数配置：
+`poll_interval_ms`、`retry_backoff_base_ms`、`retry_backoff_cap_ms`。它们会被独立保存为顶层
+`scheduling_policy`，不是公开的 Rust/provider request 字段。值必须是非负的非布尔整数，且 cap 至少为
+base；首次实际写入后，恢复时省略参数会使用已保存策略，显式冲突或非法策略会在 provider I/O 前拒绝。
+可选的 `clock_ms` 只用于注入确定性测试时钟，不会写入 state。零默认值保持既有同步行为。
+只提供 `retry_backoff_base_ms` 时，cap 会固定为同一值，表示固定间隔重试。
+
+live task 的 `next_poll_at_epoch_ms` 是持久化的绝对 epoch 毫秒：
+
+- `submit()` 在当前时间写入初始 due；
+- provider 返回 `queued` 或 `running` 时，due 为调用返回时的 `now + poll_interval_ms`；
+- 可重试错误时，due 为 `now + min(base * 2 ** (retry_count - 1), cap)`；
+- 终态成功、重试耗尽的失败、取消和 `timeout_polls` 次数超时均把 due 清为 `null`；仍可重试的错误会保留 due。
+
+在跨 provider create/poll 边界前，模拟器会先保存本次 `poll_count` 和临时 due；普通 transport exception 返回后，
+会按返回时间刷新 due，避免立即形成忙重试。若进程在调用中直接停止，只能保留临时 due 与未知 provider 结果，
+须在下一次到期后协调；完整的 crash-safe outbox/lease 属于生产 Rust 边界。`timeout_polls` 仍是次数上限，
+不是墙钟 deadline。
+
+```python
+due = capability.next_poll("r1")       # int | None；只读，不访问 provider
+result = capability.poll_if_due("r1")  # 未到期 None；到期最多一次 provider poll
+result = capability.poll("r1")         # 强制立即 poll，兼容旧同步调用方
+```
+
+`poll_if_due()` 在 simulator 的本地写锁内完成到期检查与实际操作。调用早于 due 时返回 `None`，不触发
+provider、不递增 `poll_count`，且 state 文件字节不变；到期（包括恰好相等）才最多推进一次轮询；若 task
+仍有 pending submission intent，可能先重放一次 `create(request_id)`。若 `timeout_polls` 已达到则直接记录
+timeout，不触发 provider poll。已持久化的取消意图会阻止后续 poll，直到 `cancel()` 成功对账；terminal task
+再次调用会返回其终态快照，`next_poll()` 返回 `None`。worker
+应在锁外依据 `next_poll()` 安排唤醒，不能在锁内 `sleep`。
+
+兼容规则：没有 `scheduling_policy` 且所有 task 都缺 due 的旧 state，其 live due 会迁移为 `0`（立即可调度），
+旧 terminal task 可继续缺字段；task 已带 due 却缺 policy、已经声明策略却缺 live due、live due 不是非负整数，
+或 terminal due 不是 `null`，都会 fail-closed 且保留原 state 字节不变。
+
+这些接口只证明同机、合作式调用的 JSON simulator 状态转换；不等同 scheduler lease、跨机器 worker、
+数据库事务、真实 provider deadline/幂等或 Rust trusted capability。当前没有由此证明真实 Wan、可灵、远端
+Actions、GPU、质量模型或生产部署已运行。
 
 模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
 

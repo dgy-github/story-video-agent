@@ -123,6 +123,42 @@ poll 次数上限）。重启时省略这些构造参数会恢复该策略；显
 冲突或多个历史预留价格会拒绝恢复，而不会静默重定价。旧 state 缺字段时只迁移一次并原子保存。
 这防止本地测试进程通过重启放宽自己的费用/重试边界，不替代生产 Rust 的价格目录和事务账本。
 
+### 持久化的非阻塞轮询（本地 simulator）
+
+`TrustedCapabilitySimulator` 还可以把轮询节奏写入同一个 state snapshot。构造器的可选参数为
+`poll_interval_ms`、`retry_backoff_base_ms` 和 `retry_backoff_cap_ms`；三者必须是非负的非布尔整数，且
+`retry_backoff_cap_ms >= retry_backoff_base_ms`。首次实际写入的 state 会固定独立的顶层
+`scheduling_policy`，恢复时省略参数会沿用它，显式冲突或非法持久化策略会在 provider I/O 前拒绝。
+只提供 `retry_backoff_base_ms` 时，cap 会固定为同一值，表示固定间隔重试。`clock_ms` 仅用于注入可重复的
+测试时钟，不会写入 state。
+
+每个未终态 task 的 `next_poll_at_epoch_ms` 是绝对 epoch 毫秒：新提交在当前时间到期；provider 返回
+`queued`/`running` 后设为调用返回时的 `now + poll_interval_ms`；可重试错误按
+`base * 2 ** (retry_count - 1)` 计算并以 cap 截断。跨 provider create/poll 前，已增加的 `poll_count` 与临时 due
+会先持久化；普通 transport exception 返回后，会以返回时间刷新 due，避免立即重试。若进程在调用中直接中止，
+只能保留该临时 due 与未知结果，仍须由生产 Rust outbox/lease 解决。成功、失败、取消和次数超时都会把该字段
+清为 `null`；仍可重试的 provider `failed`/transient error 不会清 due。`timeout_polls` 仍是轮询次数上限，
+不是墙钟 deadline。
+
+```python
+due = capability.next_poll("r1")       # int | None；只读观察，不访问 provider
+result = capability.poll_if_due("r1")  # 未到期为 None；到期最多执行一次 provider poll
+result = capability.poll("r1")         # 兼容旧调用方的强制立即轮询
+```
+
+`poll_if_due()` 在本地单写者围栏内完成到期检查和 provider 操作；未到期调用不改 state 字节、不增加
+`poll_count`、不触发 provider I/O。到期时最多推进一次轮询（若仍有 pending submission intent，可能先重放一次
+`create(request_id)`）；若次数上限已达到，会直接记录 timeout 而不再触发 provider poll。调用方负责根据
+`next_poll()` 自行安排唤醒，不应在 state 锁内 sleep。已持久化的取消意图会阻止后续 poll，直到 `cancel()`
+成功与 provider 对账；这条路径返回/抛出的是取消待处理，而不是继续计费。
+旧 snapshot 若没有 `scheduling_policy`，且所有 task 都缺 due 时，live task due 会迁移为 `0`（立即可调度），
+旧 terminal task 可继续缺字段；task 已带 due 却缺 policy、已经声明策略却缺 live due，或 terminal task 带非空
+due，都会 fail-closed 且不重写原文件。
+
+这些接口只是同机 JSON simulator 的 durable due-time 模型：不是 scheduler lease、跨机器 worker 协调、
+数据库事务、真实 provider 的 deadline/幂等语义，也不是 Wan、可灵、Rust trusted capability、远端 CI 或部署
+已经运行的证据。
+
 `motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和
 camera tracks，并固定线性位置、最近邻可见性和 relative-progress 重采样语义。构建器只校验
 外部检测结果，不调用姿态、物体或相机模型；真实模型接入和权重管理仍属于部署环境。

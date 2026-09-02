@@ -39,6 +39,51 @@ live task，则唯一的历史预留额会成为首次固定单价；显式价�
 重定价。旧 task-only snapshot 会在首次恢复时迁移这组策略并原子重发。该 policy 不属于公开
 Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略版本放进 Rust 的事务边界。
 
+### 本地 durable due-time 调度
+
+非阻塞轮询层不扩展字段严格匹配的 `execution_policy`，而是在同一 JSON snapshot 中独立固定：
+
+```json
+{
+  "scheduling_policy": {
+    "poll_interval_ms": 0,
+    "retry_backoff_base_ms": 0,
+    "retry_backoff_cap_ms": 0
+  }
+}
+```
+
+三个字段均为非负非布尔整数，且 cap 不得小于 base。首次实际持久化时绑定该策略；恢复时省略构造参数会
+沿用持久化值，显式冲突、字段不完整或非法值在任何 provider I/O 前 fail-closed。零默认值刻意保留历史
+同步 simulator 的立即行为；`clock_ms` 是未持久化的测试时钟注入点。`timeout_polls` 仍仅表示次数上限，
+本阶段没有把它改成 wall-clock deadline。只提供 `retry_backoff_base_ms` 时，cap 会固定为同一值，表示固定
+间隔重试。
+
+每个 live task 持有 `next_poll_at_epoch_ms`：submit 时写为当前 epoch 毫秒，`queued`/`running` 响应后写为
+调用返回时的 `now + poll_interval_ms`，可重试错误则写为受 cap 限制的指数退避
+`retry_backoff_base_ms * 2 ** (retry_count - 1)`。在 provider create/poll 之前，simulator 会先持久化本次
+`poll_count` 与临时 due；普通 transport exception 返回时会从返回时间刷新 due。进程在调用中直接中止时，
+只能保留临时 due 与未知 provider 结果，不能把它误称为完整的 crash-safe retry/lease 语义。终态成功、
+重试耗尽的失败、取消和 poll-count timeout 都必须将 due 清为 `null`；仍可重试的错误会保留下一次 due。
+
+公开的本地 Python API 是：
+
+- `next_poll(request_id) -> int | None`：只读返回 durable wake-up time；terminal task 返回 `None`。它不是
+  worker lease。
+- `poll_if_due(request_id) -> dict | None`：在同一 state 写入围栏内检查 due；尚未到期时返回 `None`，不访问
+  provider、不增加 `poll_count`、不写 state。到期时最多推进一次轮询（pending submission intent 可能先重放
+  一次 `create(request_id)`）；若次数上限已达到则直接终止而不访问 provider poll。terminal task 返回其
+  terminal snapshot。
+- `poll(request_id) -> dict`：保留为兼容旧同步调用方的强制立即轮询，不等待 due。
+
+取消意图优先于 due 和强制模式：若 `cancel()` 在 provider 边界失败，后续 poll 不会继续触达 provider 或计费，
+必须再次调用 `cancel()` 完成对账。
+
+调度 worker 应先观察 `next_poll()`，在围栏外自行安排唤醒，再用 `poll_if_due()` 竞争实际执行；不得在锁内
+sleep。旧 snapshot 若没有 `scheduling_policy` 且所有 task 都缺 due，live due 迁移为 `0`，保持原先立即轮询；
+旧 terminal 记录可继续没有该字段。task 已带 due 却缺 policy、已声明 `scheduling_policy` 的 snapshot 缺 live
+due、任何 live due 非法，或 terminal due 非 `null`，均视为损坏/部分写入并拒绝恢复，不会猜测性修复或改写原文件。
+
 ### 本地 FFmpeg 工作目录
 
 `FFmpegMediaProcessor` 不与 simulator state 混用，但同样避免以固定文件名表达“当前输出”。每个 encode
@@ -55,7 +100,8 @@ Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略�
   `request_id`。FakeProvider 的 create 是幂等测试契约，真实 provider 必须由 Rust capability
   验证官方 idempotency/query 语义。
 - provider transport error 不会被伪写成成功或失败；已持久化的 poll 次数、预算预留和 checkpoint
-  会保留，下一次调用负责 reconciliation。
+  会保留。普通异常返回时 next due 会按返回时间刷新；进程在调用中停止时只保留 poll 前临时 due，下一次
+  到期调用负责 reconciliation。
 - 并发旧实例收到 `ConcurrentStateUpdateError` 后会先重载当前 state；调用方必须从新快照重试。
 - checkpoint、任务状态和预算仍在同一个 JSON snapshot 中；没有新增第二个无事务日志。
 
@@ -82,12 +128,17 @@ Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略�
 outbox intent/result 和 artifact metadata；跨网络调用使用 lease/epoch 与 provider 官方幂等或
 查询接口。Python simulator 的文件锁只覆盖同机、合作式调用，不适用于多机 worker 或生产密钥。
 锁会跨越 fake provider 调用以验证确定性次序，因此测试 provider 必须有界超时；不要把这一
-实现直接搬到需要及时取消的生产网络路径。
+实现直接搬到需要及时取消的生产网络路径。这里的 `next_poll_at_epoch_ms` 不是 scheduler lease、
+跨机器 worker 协调或 Rust/provider deadline；它尤其不能作为真实 Wan、可灵任务调度、部署或
+exactly-once 的证据。
 
 ## 证据
 
 本次加固的回归包含：原子 artifact/state 发布失败清理、create 响应丢失后的 intent 恢复、旧
-快照 submit/cancel 拒绝、submit/cancel 交错、poll/cancel 交错以及旧状态字段迁移。验证命令：
+快照 submit/cancel 拒绝、submit/cancel 交错、poll/cancel 交错、旧状态字段迁移，以及调度层的
+到期前零 provider I/O/零 state 改写、恰好到期的一次 poll、provider 返回后的 interval 与 capped
+exponential backoff、transport error 后重启的 due 保留、所有 terminal 路径清理 due、legacy
+迁移和损坏 snapshot 的 fail-closed 行为。验证命令：
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py"

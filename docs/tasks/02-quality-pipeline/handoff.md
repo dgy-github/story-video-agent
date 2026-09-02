@@ -13,3 +13,24 @@
 2026-09-02 账本一致性加固：恢复 state 时会计算所有 task 的 `reserved_fen` 之和，并要求其精确等于顶层 `reserved_fen`；未终态 task 的金额还必须等于固定 policy 单价、终态 task 必须为零。缺失字段只对旧终态记录兼容地视为零。若旧 snapshot 没有 policy 但仍有 live task，则其唯一历史预留额成为首次固定单价；显式不同价格或多个历史价格一律拒绝，避免默认值静默重定价。高报、低报、非法金额或协调地降低明细/汇总都会在 provider I/O 前 fail-closed，且不会自动回填、修复或改写原 snapshot。这样避免受损或被篡改的 aggregate 让新的提交绕过预算上限。回归覆盖 task 明细高于/低于顶层账本、匹配账本可继续完成、活跃任务的零/缺失/低额预留、终态残留预留、旧 live task 的价格推导/冲突/多价格拒绝，以及零预留旧终态 task 的兼容恢复。它仍是本地 JSON simulator 的不变量检查，不等同于 Rust 事务账本、真实支付或多机一致性保证。
 
 2026-09-02 本地媒体隔离：`FFmpegMediaProcessor` 不再以计数式 `out_N.mp4`、固定 `source.mp4` 或固定 `concat.txt` 作为并发共享临时文件。每次 encode 先写唯一隐藏 `.ffmpeg-*.mp4`，成功后才发布返回路径；concat 清单与 artifact source 副本也唯一化并在 finally 中清理。命令禁用 stdin、使用有限超时，控制字符路径和不合法合成参数会拒绝；测试覆盖真实 MP4 裁剪/拼接、含单引号路径、失败/超时临时清理及同一 work_dir 的并发 concat。该实现仍是本地 FFmpeg stream-copy 工具：兼容性、关键帧裁剪、资源配额、真实媒体来源和最终 artifact 存储由生产 Rust capability 单独负责。
+
+2026-09-02 持久化非阻塞轮询：调度策略独立于严格字段集的
+`execution_policy`，在同一 JSON snapshot 顶层持久化 `scheduling_policy`：
+`poll_interval_ms`、`retry_backoff_base_ms`、`retry_backoff_cap_ms`。首次实际写入时绑定策略，恢复
+省略构造参数沿用已保存值；显式冲突、非法字段、`cap < base` 或损坏的 due 时间在 provider I/O 前
+fail-closed。新 task 的 `next_poll_at_epoch_ms` 写为当前 epoch 毫秒；`queued`/`running` 使用调用返回时的
+`now + poll_interval_ms`，可重试错误使用 capped exponential backoff；终态成功、重试耗尽的失败、取消和
+`timeout_polls` 次数超时清空为 `null`，仍可重试的错误保留 due。只提供 base 时 cap 固定为 base。跨 provider
+create/poll 前会先持久化 `poll_count` 与临时 due，
+普通 transport exception 返回后会按返回时间刷新 due；进程在调用中停止只能保留临时 due 与未知结果。新增
+`next_poll(request_id)`（只读观察）和
+`poll_if_due(request_id)`（到期才最多一次 provider poll）；未到期返回 `None` 且 provider 零调用、
+state 字节不变；保留 `poll(request_id)` 的强制立即兼容语义。已持久化的取消意图会阻止后续 poll，直到
+`cancel()` 成功对账。调用方在锁外依据 due 自行安排唤醒，
+不得在锁内 sleep。缺少调度策略且所有 task 都缺 due 的旧 live task 会迁移为 `0`，旧 terminal 可缺字段；
+task 已带 due 却缺 policy、已声明策略却缺 live due 或 terminal due 非空则拒绝且不改原 state。
+
+这仍是同机、合作式 JSON simulator 的 durable due-time 模型，不是 scheduler lease、跨机器 worker、
+数据库事务、真实 provider deadline/幂等、Rust trusted capability 或 Wan/可灵/部署验证。当前调度回归、
+最终提交和远端运行状态必须以写入时及后续工作树测试、Git 和 CI 的新证据为准；本条历史记录本身不替代
+这些证据，也不表示已经部署。

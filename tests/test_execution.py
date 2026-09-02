@@ -18,8 +18,12 @@ from story_video_agent.workflow import VideoPromptWorkflow
 class CreateThenRaiseProvider(FakeProvider):
     """Fake provider with an ambiguous create outcome for recovery tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock=None, first_create_elapsed_ms: int = 0,
+                 retry_create_elapsed_ms: int = 0) -> None:
         super().__init__()
+        self.clock = clock
+        self.first_create_elapsed_ms = first_create_elapsed_ms
+        self.retry_create_elapsed_ms = retry_create_elapsed_ms
         self.create_calls: list[str] = []
         self.raise_once = True
 
@@ -28,7 +32,11 @@ class CreateThenRaiseProvider(FakeProvider):
         super().create(task_id)
         if self.raise_once:
             self.raise_once = False
+            if self.clock is not None:
+                self.clock.advance(self.first_create_elapsed_ms)
             raise ConnectionError("response lost after provider accepted create")
+        if self.clock is not None:
+            self.clock.advance(self.retry_create_elapsed_ms)
 
 
 class BlockingCreateProvider(FakeProvider):
@@ -75,6 +83,55 @@ class BlockingPollProvider(FakeProvider):
         self.events.append("cancel")
         self.cancel_called.set()
         super().cancel(task_id)
+
+
+class ManualClock:
+    """Deterministic non-blocking clock used by durable scheduler tests."""
+
+    def __init__(self, now_ms: int = 0) -> None:
+        self.now_ms = now_ms
+
+    def __call__(self) -> int:
+        return self.now_ms
+
+    def advance(self, delta_ms: int) -> None:
+        self.now_ms += delta_ms
+
+
+class PollThenRaiseProvider(FakeProvider):
+    """Raise once at the provider boundary, then return a scripted result."""
+
+    def __init__(self, response: dict, *, clock: ManualClock | None = None,
+                 first_poll_elapsed_ms: int = 0) -> None:
+        super().__init__()
+        self.response = response
+        self.clock = clock
+        self.first_poll_elapsed_ms = first_poll_elapsed_ms
+        self.poll_calls = 0
+        self.raise_once = True
+
+    def poll(self, task_id: str) -> dict:
+        self.poll_calls += 1
+        if self.raise_once:
+            self.raise_once = False
+            if self.clock is not None:
+                self.clock.advance(self.first_poll_elapsed_ms)
+            raise ConnectionError("poll transport unavailable")
+        return dict(self.response)
+
+
+class AdvancingPollProvider(FakeProvider):
+    """Advance the injected clock while a fake provider poll is in flight."""
+
+    def __init__(self, scripts: dict[str, list[dict]], clock: ManualClock,
+                 elapsed_ms: int) -> None:
+        super().__init__(scripts)
+        self.clock = clock
+        self.elapsed_ms = elapsed_ms
+
+    def poll(self, task_id: str) -> dict:
+        self.clock.advance(self.elapsed_ms)
+        return super().poll(task_id)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -220,6 +277,35 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(provider.create_calls, ["r1", "r1"])
         self.assertEqual(recovered.state["reserved_fen"], 80)
         self.assertEqual(set(recovered.state["tasks"]), {"r1"})
+
+    def test_pending_create_reconciliation_refreshes_due_after_provider_returns(self):
+        clock = ManualClock(5_000)
+        provider = CreateThenRaiseProvider(
+            clock=clock, first_create_elapsed_ms=1_000,
+            retry_create_elapsed_ms=500,
+        )
+        cap = self.capability(
+            provider, clock_ms=clock, poll_interval_ms=300,
+        )
+
+        with self.assertRaisesRegex(ConnectionError, "response lost"):
+            cap.submit({"request_id": "r1"})
+
+        persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(clock(), 6_000)
+        self.assertEqual(persisted["tasks"]["r1"]["next_poll_at_epoch_ms"], 6_300)
+        recovered = self.capability(provider, clock_ms=clock)
+        self.assertIsNone(recovered.poll_if_due("r1"))
+        self.assertEqual(provider.create_calls, ["r1"])
+
+        clock.advance(300)
+        running = recovered.poll_if_due("r1")
+
+        self.assertEqual(clock(), 6_800)
+        self.assertEqual(provider.create_calls, ["r1", "r1"])
+        self.assertEqual(provider.polls, {"r1": 1})
+        self.assertEqual(running["state"], "running")
+        self.assertEqual(running["next_poll_at_epoch_ms"], 7_100)
 
     def test_cancelling_a_pending_submission_keeps_submit_idempotent(self):
         provider = CreateThenRaiseProvider()
@@ -465,6 +551,459 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(provider.polls, {})
                 self.assertEqual(state_path.read_bytes(), before)
 
+    def test_new_state_persists_scheduling_policy_and_initial_due(self):
+        state_path = self.root / "state.json"
+        clock = ManualClock(1_234)
+        cap = self.capability(
+            clock_ms=clock,
+            poll_interval_ms=250,
+            retry_backoff_base_ms=40,
+            retry_backoff_cap_ms=160,
+        )
+
+        cap.submit({"request_id": "r1"})
+
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["scheduling_policy"], {
+            "poll_interval_ms": 250,
+            "retry_backoff_base_ms": 40,
+            "retry_backoff_cap_ms": 160,
+        })
+        self.assertEqual(persisted["tasks"]["r1"]["next_poll_at_epoch_ms"], 1_234)
+        self.assertEqual(cap.next_poll("r1"), 1_234)
+
+    def test_recovery_uses_persisted_scheduling_policy_and_rejects_conflicts(self):
+        state_path = self.root / "state.json"
+        clock = ManualClock(2_000)
+        cap = self.capability(
+            clock_ms=clock,
+            poll_interval_ms=300,
+            retry_backoff_base_ms=25,
+            retry_backoff_cap_ms=100,
+        )
+        cap.submit({"request_id": "r1"})
+        before = state_path.read_bytes()
+
+        recovered = self.capability(clock_ms=clock)
+        self.assertEqual(recovered.poll_interval_ms, 300)
+        self.assertEqual(recovered.retry_backoff_base_ms, 25)
+        self.assertEqual(recovered.retry_backoff_cap_ms, 100)
+        self.assertEqual(recovered.next_poll("r1"), 2_000)
+        self.assertEqual(state_path.read_bytes(), before)
+
+        for field, conflicting_value in (
+            ("poll_interval_ms", 301),
+            ("retry_backoff_base_ms", 26),
+            ("retry_backoff_cap_ms", 101),
+        ):
+            with self.subTest(field=field):
+                provider = mock.Mock(spec=FakeProvider)
+                with self.assertRaisesRegex(ValueError, field):
+                    self.capability(
+                        provider, clock_ms=clock,
+                        **{field: conflicting_value},
+                    )
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_invalid_scheduling_policy_is_rejected_before_state_or_provider_io(self):
+        invalid_policies = (
+            {"poll_interval_ms": -1},
+            {"poll_interval_ms": True},
+            {"retry_backoff_base_ms": 1.5},
+            {"retry_backoff_cap_ms": "100"},
+            {"retry_backoff_base_ms": 101, "retry_backoff_cap_ms": 100},
+        )
+        for index, policy in enumerate(invalid_policies):
+            with self.subTest(policy=policy):
+                state_path = self.root / f"invalid-scheduling-policy-{index}.json"
+                provider = mock.Mock(spec=FakeProvider)
+                with self.assertRaises(ValueError):
+                    TrustedCapabilitySimulator(
+                        state_path, self.store, provider,
+                        clock_ms=ManualClock(), **policy,
+                    )
+                self.assertFalse(state_path.exists())
+                self.assertEqual(provider.mock_calls, [])
+
+    def test_invalid_persisted_scheduling_policy_is_rejected_without_rewriting_state(self):
+        state_path = self.root / "invalid-persisted-scheduling-policy.json"
+        state_path.write_text(json.dumps({
+            "tasks": {}, "reserved_fen": 0, "spent_fen": 0,
+            "runs": {}, "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 10,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+            "scheduling_policy": {
+                "poll_interval_ms": 10,
+                "retry_backoff_base_ms": 20,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaises(ValueError):
+            TrustedCapabilitySimulator(state_path, self.store, provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_in_memory_schedule_tampering_is_rejected_before_force_poll_or_save(self):
+        clock = ManualClock(1_000)
+        provider = mock.Mock(spec=FakeProvider)
+        provider.poll.return_value = {
+            "state": "running",
+        }
+        cap = self.capability(provider, clock_ms=clock)
+        cap.submit({"request_id": "r1"})
+        before = (self.root / "state.json").read_bytes()
+
+        cap.state["tasks"]["r1"]["next_poll_at_epoch_ms"] = True
+        with self.assertRaisesRegex(ValueError, "next_poll_at_epoch_ms"):
+            cap.poll("r1")
+        self.assertEqual(provider.poll.call_count, 0)
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+        cap.state["tasks"]["r1"]["next_poll_at_epoch_ms"] = 1_000
+        cap.state["scheduling_policy"]["poll_interval_ms"] = True
+        with self.assertRaisesRegex(ValueError, "scheduling policy"):
+            cap._save()
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+    def test_poll_if_due_is_a_noop_before_due_and_polls_once_at_due(self):
+        clock = ManualClock(1_000)
+        provider = FakeProvider({"r1": [
+            {"state": "running"},
+            {"state": "succeeded", "content": base64.b64encode(b"scheduled").decode()},
+        ]})
+        cap = self.capability(provider, clock_ms=clock, poll_interval_ms=100)
+        cap.submit({"request_id": "r1"})
+
+        running = cap.poll_if_due("r1")
+        self.assertIsNotNone(running)
+        self.assertEqual(running["state"], "running")
+        self.assertEqual(running["next_poll_at_epoch_ms"], 1_100)
+        self.assertEqual(provider.polls, {"r1": 1})
+        before = (self.root / "state.json").read_bytes()
+
+        clock.advance(99)
+        self.assertIsNone(cap.poll_if_due("r1"))
+        self.assertEqual(cap.next_poll("r1"), 1_100)
+        self.assertEqual(provider.polls, {"r1": 1})
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+        clock.advance(1)
+        succeeded = cap.poll_if_due("r1")
+        self.assertIsNotNone(succeeded)
+        self.assertEqual(succeeded["state"], "succeeded")
+        self.assertEqual(provider.polls, {"r1": 2})
+        self.assertIsNone(succeeded["next_poll_at_epoch_ms"])
+        self.assertIsNone(cap.next_poll("r1"))
+
+    def test_poll_if_due_schedules_from_provider_completion_time(self):
+        clock = ManualClock(1_000)
+        provider = AdvancingPollProvider(
+            {"r1": [{"state": "running"}]}, clock, elapsed_ms=250,
+        )
+        cap = self.capability(provider, clock_ms=clock, poll_interval_ms=100)
+        cap.submit({"request_id": "r1"})
+
+        running = cap.poll_if_due("r1")
+
+        self.assertEqual(clock(), 1_250)
+        self.assertEqual(running["state"], "running")
+        self.assertEqual(running["next_poll_at_epoch_ms"], 1_350)
+        clock.advance(99)
+        self.assertIsNone(cap.poll_if_due("r1"))
+        self.assertEqual(provider.polls, {"r1": 1})
+
+    def test_poll_transport_error_persists_future_due_across_restart(self):
+        clock = ManualClock(5_000)
+        provider = PollThenRaiseProvider({
+            "state": "succeeded",
+            "content": base64.b64encode(b"after-transport-error").decode(),
+        }, clock=clock, first_poll_elapsed_ms=1_000)
+        cap = self.capability(provider, clock_ms=clock, poll_interval_ms=300)
+        cap.submit({"request_id": "r1"})
+
+        with self.assertRaisesRegex(ConnectionError, "transport unavailable"):
+            cap.poll_if_due("r1")
+        self.assertEqual(provider.poll_calls, 1)
+        persisted = json.loads((self.root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["tasks"]["r1"]["poll_count"], 1)
+        self.assertEqual(persisted["tasks"]["r1"]["next_poll_at_epoch_ms"], 6_300)
+        before = (self.root / "state.json").read_bytes()
+
+        recovered = self.capability(provider, clock_ms=clock)
+        self.assertEqual(recovered.next_poll("r1"), 6_300)
+        self.assertIsNone(recovered.poll_if_due("r1"))
+        self.assertEqual(provider.poll_calls, 1)
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+        clock.advance(300)
+        resumed = recovered.poll_if_due("r1")
+        self.assertEqual(resumed["state"], "succeeded")
+        self.assertEqual(provider.poll_calls, 2)
+
+    def test_transient_retry_uses_exponential_backoff_cap_and_survives_restart(self):
+        clock = ManualClock(7_000)
+        provider = FakeProvider({"r1": [
+            {"state": "transient_error", "error": "first"},
+            {"state": "transient_error", "error": "second"},
+            {"state": "transient_error", "error": "third"},
+            {"state": "succeeded", "content": base64.b64encode(b"retry-ok").decode()},
+        ]})
+        cap = self.capability(
+            provider, clock_ms=clock, poll_interval_ms=999,
+            retry_backoff_base_ms=200, retry_backoff_cap_ms=500, max_retries=4,
+        )
+        cap.submit({"request_id": "r1"})
+
+        first = cap.poll_if_due("r1")
+        self.assertEqual(first["state"], "queued")
+        self.assertEqual(first["retry_count"], 1)
+        self.assertEqual(first["next_poll_at_epoch_ms"], 7_200)
+        before = (self.root / "state.json").read_bytes()
+        clock.advance(199)
+        self.assertIsNone(cap.poll_if_due("r1"))
+        self.assertEqual(provider.polls, {"r1": 1})
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+        clock.advance(1)
+        second = cap.poll_if_due("r1")
+        self.assertEqual(second["retry_count"], 2)
+        self.assertEqual(second["next_poll_at_epoch_ms"], 7_600)
+
+        clock.advance(400)
+        third = cap.poll_if_due("r1")
+        self.assertEqual(third["retry_count"], 3)
+        self.assertEqual(third["next_poll_at_epoch_ms"], 8_100)
+        self.assertIn("retry:3", third["events"])
+
+        recovered = self.capability(provider, clock_ms=clock)
+        self.assertEqual(recovered.next_poll("r1"), 8_100)
+        clock.advance(499)
+        self.assertIsNone(recovered.poll_if_due("r1"))
+        self.assertEqual(provider.polls, {"r1": 3})
+        clock.advance(1)
+        succeeded = recovered.poll_if_due("r1")
+        self.assertEqual(succeeded["state"], "succeeded")
+        self.assertEqual(provider.polls, {"r1": 4})
+        self.assertIsNone(succeeded["next_poll_at_epoch_ms"])
+
+    def test_terminal_cancel_retry_exhaustion_and_timeout_clear_due(self):
+        def make(name: str, provider: FakeProvider, clock: ManualClock, **kwargs):
+            return TrustedCapabilitySimulator(
+                self.root / f"{name}.json", self.store, provider,
+                clock_ms=clock, **kwargs,
+            )
+
+        success_clock = ManualClock(10)
+        success = make(
+            "terminal-success", FakeProvider({"s": [{
+                "state": "succeeded", "content": base64.b64encode(b"ok").decode(),
+            }]}), success_clock,
+        )
+        success.submit({"request_id": "s"})
+        success_task = success.poll_if_due("s")
+        self.assertEqual(success_task["state"], "succeeded")
+        self.assertIsNone(success_task["next_poll_at_epoch_ms"])
+
+        cancel_clock = ManualClock(20)
+        cancelled = make("terminal-cancel", FakeProvider(), cancel_clock)
+        cancelled.submit({"request_id": "c"})
+        cancelled_task = cancelled.cancel("c")
+        self.assertEqual(cancelled_task["state"], "cancelled")
+        self.assertIsNone(cancelled_task["next_poll_at_epoch_ms"])
+
+        retry_clock = ManualClock(30)
+        exhausted = make(
+            "terminal-retry", FakeProvider({"e": [{"state": "failed", "error": "down"}]}),
+            retry_clock, max_retries=0,
+        )
+        exhausted.submit({"request_id": "e"})
+        exhausted_task = exhausted.poll_if_due("e")
+        self.assertEqual(exhausted_task["state"], "failed")
+        self.assertIsNone(exhausted_task["next_poll_at_epoch_ms"])
+
+        timeout_clock = ManualClock(40)
+        timed_out = make(
+            "terminal-timeout", FakeProvider({"t": [{"state": "running"}]}),
+            timeout_clock, timeout_polls=1, poll_interval_ms=1,
+        )
+        timed_out.submit({"request_id": "t"})
+        self.assertEqual(timed_out.poll_if_due("t")["state"], "running")
+        timeout_clock.advance(1)
+        timeout_task = timed_out.poll_if_due("t")
+        self.assertEqual(timeout_task["state"], "failed")
+        self.assertEqual(timeout_task["error"], "timeout")
+        self.assertIsNone(timeout_task["next_poll_at_epoch_ms"])
+
+    def test_pending_cancellation_fences_due_and_forced_polls(self):
+        clock = ManualClock(50)
+        provider = FakeProvider()
+        provider.cancel = mock.Mock(side_effect=ConnectionError("cancel unavailable"))
+        cap = self.capability(provider, clock_ms=clock)
+        cap.submit({"request_id": "r1"})
+
+        with self.assertRaisesRegex(ConnectionError, "cancel unavailable"):
+            cap.cancel("r1")
+        before = (self.root / "state.json").read_bytes()
+        self.assertTrue(cap.state["tasks"]["r1"]["cancel_requested"])
+
+        with self.assertRaisesRegex(RuntimeError, "pending cancellation intent"):
+            cap.poll_if_due("r1")
+        with self.assertRaisesRegex(RuntimeError, "pending cancellation intent"):
+            cap.poll("r1")
+        self.assertEqual(provider.polls, {"r1": 0})
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
+        provider.cancel.side_effect = None
+        self.assertEqual(cap.cancel("r1")["state"], "cancelled")
+
+    def test_legacy_live_task_missing_due_migrates_to_immediate_due(self):
+        state_path = self.root / "legacy-live.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "events": [],
+            }},
+            "reserved_fen": 10,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        clock = ManualClock(9_000)
+        provider = FakeProvider({"r1": [{
+            "state": "succeeded", "content": base64.b64encode(b"legacy").decode(),
+        }]})
+
+        recovered = TrustedCapabilitySimulator(
+            state_path, self.store, provider, clock_ms=clock,
+            budget_fen=20, price_fen=10, max_retries=0, timeout_polls=1,
+            poll_interval_ms=100,
+        )
+
+        self.assertEqual(recovered.next_poll("r1"), 0)
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["tasks"]["r1"]["next_poll_at_epoch_ms"], 0)
+        self.assertEqual(recovered.poll_if_due("r1")["state"], "succeeded")
+        self.assertEqual(provider.polls, {"r1": 1})
+
+    def test_legacy_state_with_scheduler_due_but_missing_policy_fails_closed(self):
+        state_path = self.root / "legacy-mixed-scheduler.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "next_poll_at_epoch_ms": 100,
+            }},
+            "reserved_fen": 10, "spent_fen": 0,
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "scheduling_policy is required"):
+            TrustedCapabilitySimulator(state_path, self.store, provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_persisted_policy_live_task_missing_due_fails_closed_without_rewriting_state(self):
+        state_path = self.root / "persisted-policy-missing-due.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "submission_state": "submitted", "cancel_requested": False,
+                "events": ["submitted"],
+            }},
+            "reserved_fen": 10, "spent_fen": 0, "runs": {}, "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 10,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+            "scheduling_policy": {
+                "poll_interval_ms": 100,
+                "retry_backoff_base_ms": 20,
+                "retry_backoff_cap_ms": 100,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "next_poll_at_epoch_ms"):
+            TrustedCapabilitySimulator(state_path, self.store, provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_terminal_task_with_non_null_due_fails_closed_without_rewriting_state(self):
+        state_path = self.root / "terminal-non-null-due.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "succeeded", "poll_count": 1,
+                "retry_count": 0, "reserved_fen": 0, "artifact_ref": None,
+                "submission_state": "submitted", "cancel_requested": False,
+                "next_poll_at_epoch_ms": 123, "events": ["succeeded"],
+            }},
+            "reserved_fen": 0, "spent_fen": 0, "runs": {}, "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 10,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+            "scheduling_policy": {
+                "poll_interval_ms": 100,
+                "retry_backoff_base_ms": 20,
+                "retry_backoff_cap_ms": 100,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "terminal task next_poll_at_epoch_ms"):
+            TrustedCapabilitySimulator(state_path, self.store, provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_invalid_clock_values_fail_before_persisting_or_provider_io(self):
+        clocks = (
+            object(),
+            lambda: True,
+            lambda: -1,
+            lambda: 1.5,
+            lambda: "100",
+        )
+        for index, clock in enumerate(clocks):
+            with self.subTest(clock=clock):
+                state_path = self.root / f"invalid-clock-{index}.json"
+                provider = mock.Mock(spec=FakeProvider)
+                with self.assertRaisesRegex(ValueError, "clock_ms"):
+                    TrustedCapabilitySimulator(
+                        state_path, self.store, provider, clock_ms=clock,
+                    )
+                self.assertFalse(state_path.exists())
+                self.assertEqual(provider.mock_calls, [])
+
+        legacy_path = self.root / "invalid-clock-legacy.json"
+        legacy_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "events": [],
+            }},
+            "reserved_fen": 10, "spent_fen": 0,
+        }), encoding="utf-8")
+        before = legacy_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+        with self.assertRaisesRegex(ValueError, "clock_ms"):
+            TrustedCapabilitySimulator(
+                legacy_path, self.store, provider, clock_ms=lambda: -1,
+            )
+        self.assertEqual(legacy_path.read_bytes(), before)
+        self.assertEqual(provider.mock_calls, [])
+
     def test_legacy_state_migrates_execution_policy_and_can_resume(self):
         state_path = self.root / "state.json"
         state_path.write_text(json.dumps({
@@ -655,7 +1194,16 @@ class ExecutionTests(unittest.TestCase):
 
         recovered = self.capability(provider)
         self.assertEqual(provider.polls, {})
-        self.assertEqual(state_path.read_bytes(), before)
+        # The matching legacy snapshot is accepted, then upgraded with the
+        # durable scheduler policy and immediately-due timestamp.
+        self.assertNotEqual(state_path.read_bytes(), before)
+        migrated = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(migrated["scheduling_policy"], {
+            "poll_interval_ms": 0,
+            "retry_backoff_base_ms": 0,
+            "retry_backoff_cap_ms": 0,
+        })
+        self.assertEqual(migrated["tasks"]["r1"]["next_poll_at_epoch_ms"], 0)
         task = recovered.poll("r1")
 
         self.assertEqual(task["state"], "succeeded")
