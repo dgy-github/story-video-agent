@@ -412,6 +412,154 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(set(recovered.state["tasks"]), {"r1"})
         self.assertEqual(recovered.state["reserved_fen"], 80)
 
+    def test_new_state_persists_execution_policy_with_its_first_snapshot(self):
+        state_path = self.root / "state.json"
+        cap = self.capability(
+            budget_fen=250, price_fen=25, max_retries=3, timeout_polls=7,
+        )
+        self.assertFalse(state_path.exists())
+
+        cap.submit({"request_id": "r1"})
+
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["execution_policy"], {
+            "budget_fen": 250,
+            "price_fen": 25,
+            "max_retries": 3,
+            "timeout_polls": 7,
+        })
+
+    def test_recovery_uses_persisted_execution_policy_when_omitted(self):
+        cap = self.capability(
+            budget_fen=100, price_fen=80, max_retries=1, timeout_polls=2,
+        )
+        cap.submit({"request_id": "r1"})
+
+        recovered = self.capability()
+
+        self.assertEqual(recovered.budget_fen, 100)
+        self.assertEqual(recovered.price_fen, 80)
+        self.assertEqual(recovered.max_retries, 1)
+        self.assertEqual(recovered.timeout_polls, 2)
+        with self.assertRaisesRegex(RuntimeError, "budget_exceeded"):
+            recovered.submit({"request_id": "r2"})
+
+    def test_recovery_rejects_conflicting_execution_policy_before_provider_io(self):
+        cap = self.capability(
+            budget_fen=100, price_fen=80, max_retries=1, timeout_polls=2,
+        )
+        cap.submit({"request_id": "r1"})
+        state_path = self.root / "state.json"
+        before = state_path.read_bytes()
+
+        for field, conflicting_value in (
+            ("budget_fen", 101),
+            ("price_fen", 81),
+            ("max_retries", 2),
+            ("timeout_polls", 3),
+        ):
+            with self.subTest(field=field):
+                provider = FakeProvider()
+                with self.assertRaisesRegex(ValueError, field):
+                    self.capability(provider, **{field: conflicting_value})
+                self.assertEqual(provider.polls, {})
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_legacy_state_migrates_execution_policy_and_can_resume(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "events": [],
+            }},
+            "reserved_fen": 10,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        provider = FakeProvider({"r1": [{
+            "state": "succeeded", "content": base64.b64encode(b"legacy-video").decode(),
+        }]})
+
+        recovered = self.capability(
+            provider, budget_fen=20, price_fen=10, max_retries=0, timeout_polls=1,
+        )
+
+        self.assertEqual(recovered.state["execution_policy"], {
+            "budget_fen": 20,
+            "price_fen": 10,
+            "max_retries": 0,
+            "timeout_polls": 1,
+        })
+        self.assertEqual(recovered.poll("r1")["state"], "succeeded")
+        self.assertEqual(recovered.state["spent_fen"], 10)
+
+    def test_invalid_execution_policy_is_rejected_before_state_or_provider_io(self):
+        invalid_policies = (
+            {"budget_fen": -1},
+            {"budget_fen": True},
+            {"price_fen": 0},
+            {"price_fen": -1},
+            {"max_retries": -1},
+            {"max_retries": True},
+            {"timeout_polls": 0},
+            {"timeout_polls": float("nan")},
+        )
+        for index, policy in enumerate(invalid_policies):
+            with self.subTest(policy=policy):
+                state_path = self.root / f"invalid-policy-{index}.json"
+                provider = FakeProvider()
+                with self.assertRaises(ValueError):
+                    TrustedCapabilitySimulator(state_path, self.store, provider, **policy)
+                self.assertFalse(state_path.exists())
+                self.assertEqual(provider.polls, {})
+
+    def test_persisted_state_over_execution_policy_budget_is_rejected(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {}, "reserved_fen": 80, "spent_fen": 21,
+            "runs": {}, "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 10,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = FakeProvider()
+
+        with self.assertRaisesRegex(ValueError, "budget totals exceed"):
+            self.capability(provider)
+
+        self.assertEqual(provider.polls, {})
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_invalid_persisted_execution_policy_is_rejected_before_provider_io(self):
+        invalid_policies = (
+            {"budget_fen": 100, "price_fen": 10, "max_retries": 1},
+            {
+                "budget_fen": 100, "price_fen": True,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+            {
+                "budget_fen": 100, "price_fen": 10, "max_retries": 1,
+                "timeout_polls": 2, "unexpected": "value",
+            },
+        )
+        for index, policy in enumerate(invalid_policies):
+            with self.subTest(policy=policy):
+                state_path = self.root / f"invalid-persisted-policy-{index}.json"
+                state_path.write_text(json.dumps({
+                    "tasks": {}, "reserved_fen": 0, "spent_fen": 0,
+                    "runs": {}, "completed_runs": {}, "execution_policy": policy,
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                provider = FakeProvider()
+
+                with self.assertRaises(ValueError):
+                    TrustedCapabilitySimulator(state_path, self.store, provider)
+
+                self.assertEqual(provider.polls, {})
+                self.assertEqual(state_path.read_bytes(), before)
+
     def test_legacy_task_without_fingerprint_cannot_be_resubmitted(self):
         state_path = self.root / "state.json"
         state_path.write_text(json.dumps({

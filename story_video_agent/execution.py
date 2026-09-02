@@ -179,23 +179,50 @@ class TrustedCapabilitySimulator:
     # timeout is a failed task with a machine-readable reason, not a sixth wire
     # status: the Rust gateway exposes bounded polling as a Timeout error.
     TERMINAL = {"succeeded", "failed", "cancelled"}
+    # The simulator's cost and retry limits are part of one durable state
+    # snapshot.  They cannot be changed by constructing a new instance after a
+    # reservation has been written.  Production policy belongs in the Rust
+    # capability's transactional store; this only protects the local test
+    # simulator from silently weakening its own controls on recovery.
+    DEFAULT_EXECUTION_POLICY = {
+        "budget_fen": 10_000,
+        "price_fen": 100,
+        "max_retries": 2,
+        "timeout_polls": 5,
+    }
+    _EXECUTION_POLICY_MINIMUMS = {
+        "budget_fen": 0,
+        "price_fen": 1,
+        "max_retries": 0,
+        "timeout_polls": 1,
+    }
 
     def __init__(self, state_path: Path, store: ArtifactStore, provider: FakeProvider,
-                 *, budget_fen: int = 10_000, price_fen: int = 100,
-                 max_retries: int = 2, timeout_polls: int = 5) -> None:
+                 *, budget_fen: int | None = None, price_fen: int | None = None,
+                 max_retries: int | None = None, timeout_polls: int | None = None) -> None:
         self.state_path = Path(state_path)
         self.store = store
         self.provider = provider
-        self.budget_fen = budget_fen
-        self.price_fen = price_fen
-        self.max_retries = max_retries
-        self.timeout_polls = timeout_polls
+        requested_policy = self._validate_requested_execution_policy({
+            "budget_fen": budget_fen,
+            "price_fen": price_fen,
+            "max_retries": max_retries,
+            "timeout_polls": timeout_polls,
+        })
         self._state_fingerprint: str | None = None
         self.state = self._load()
+        state_was_persisted = self._state_fingerprint is not None
         normalized = self._normalize_state()
+        policy_migrated = self._bind_execution_policy(requested_policy)
         migrated = self._migrate_legacy_timeout_tasks()
         migrated_submission_state = self._migrate_legacy_submission_states()
-        if normalized or migrated or migrated_submission_state:
+        self._validate_state_budget_totals()
+        # Do not create an empty state file merely by constructing a simulator.
+        # Its policy is still included in the first snapshot that is actually
+        # persisted.  Existing state files, including legacy task-only files,
+        # are upgraded immediately so a later process cannot choose a new
+        # budget/retry policy for their outstanding work.
+        if state_was_persisted and (normalized or policy_migrated or migrated or migrated_submission_state):
             self._save()
 
     def get_run_checkpoint(self, run_id: str) -> dict[str, Any] | None:
@@ -494,6 +521,87 @@ class TrustedCapabilitySimulator:
         except KeyError as exc:
             raise KeyError("unknown request_id") from exc
 
+    @classmethod
+    def _validate_requested_execution_policy(cls, values: dict[str, Any]) -> dict[str, int]:
+        """Validate only explicitly supplied constructor policy overrides."""
+
+        requested: dict[str, int] = {}
+        for field, value in values.items():
+            if value is not None:
+                requested[field] = cls._validate_execution_policy_value(field, value)
+        return requested
+
+    @classmethod
+    def _validate_execution_policy_value(cls, field: str, value: Any) -> int:
+        if field not in cls.DEFAULT_EXECUTION_POLICY:
+            raise ValueError("unsupported simulator execution policy field")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"execution policy {field} must be a non-boolean integer")
+        if value < cls._EXECUTION_POLICY_MINIMUMS[field]:
+            raise ValueError(
+                f"execution policy {field} must be at least "
+                f"{cls._EXECUTION_POLICY_MINIMUMS[field]}"
+            )
+        return value
+
+    @classmethod
+    def _validate_execution_policy(cls, value: Any) -> dict[str, int]:
+        if not isinstance(value, dict) or set(value) != set(cls.DEFAULT_EXECUTION_POLICY):
+            raise ValueError("simulator execution_policy has invalid fields")
+        return {
+            field: cls._validate_execution_policy_value(field, value[field])
+            for field in cls.DEFAULT_EXECUTION_POLICY
+        }
+
+    def _bind_execution_policy(self, requested: dict[str, int]) -> bool:
+        """Bind constructor settings to durable state without silent overrides.
+
+        Legacy snapshots did not contain an execution policy.  They inherit the
+        explicitly supplied settings (or current defaults) exactly once and are
+        immediately re-published by the caller.  A state that already has a
+        policy is authoritative: recovery may omit settings, but a conflicting
+        explicit setting would weaken or otherwise reinterpret existing work,
+        so it is rejected before provider I/O.
+        """
+
+        if "execution_policy" not in self.state:
+            policy = {
+                field: requested.get(field, default)
+                for field, default in self.DEFAULT_EXECUTION_POLICY.items()
+            }
+            policy = self._validate_execution_policy(policy)
+            self.state["execution_policy"] = policy
+            migrated = True
+        else:
+            policy = self._validate_execution_policy(self.state["execution_policy"])
+            conflicts = [
+                field for field, requested_value in requested.items()
+                if requested_value != policy[field]
+            ]
+            if conflicts:
+                raise ValueError(
+                    "execution policy conflicts with persisted state: "
+                    + ", ".join(sorted(conflicts))
+                )
+            migrated = False
+
+        self.budget_fen = policy["budget_fen"]
+        self.price_fen = policy["price_fen"]
+        self.max_retries = policy["max_retries"]
+        self.timeout_polls = policy["timeout_polls"]
+        return migrated
+
+    def _validate_state_budget_totals(self) -> None:
+        """Reject snapshots whose durable ledger already exceeds its policy."""
+
+        reserved = self.state["reserved_fen"]
+        spent = self.state["spent_fen"]
+        if (isinstance(reserved, bool) or not isinstance(reserved, int) or reserved < 0
+                or isinstance(spent, bool) or not isinstance(spent, int) or spent < 0):
+            raise ValueError("simulator state budget totals must be non-negative integers")
+        if reserved + spent > self.budget_fen:
+            raise ValueError("simulator state budget totals exceed execution policy")
+
     @staticmethod
     def _canonical_sha256(value: Any) -> str:
         """Return a stable digest for JSON-safe data without retaining its contents."""
@@ -678,8 +786,12 @@ class TrustedCapabilitySimulator:
         if (not isinstance(self.state["tasks"], dict)
                 or not isinstance(self.state["runs"], dict)
                 or not isinstance(self.state["completed_runs"], dict)
+                or isinstance(self.state["reserved_fen"], bool)
                 or not isinstance(self.state["reserved_fen"], int)
-                or not isinstance(self.state["spent_fen"], int)):
+                or self.state["reserved_fen"] < 0
+                or isinstance(self.state["spent_fen"], bool)
+                or not isinstance(self.state["spent_fen"], int)
+                or self.state["spent_fen"] < 0):
             raise ValueError("simulator state has invalid top-level fields")
         return changed
 

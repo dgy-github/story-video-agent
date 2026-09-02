@@ -114,6 +114,11 @@ state snapshot 仍先写同目录唯一临时文件、flush/fsync，再原子替
 `ConcurrentStateUpdateError`；调用方应从已刷新的 state 重试。它不是分布式 lease，也不证明
 第三方 provider、Rust capability 或云端 API 的 exactly-once 语义。
 
+首次实际写入的 simulator state 还会固定 `execution_policy`（预算、单任务价格、最大重试和
+poll 次数上限）。重启时省略这些构造参数会恢复该策略；显式传入不同值、非法数值，或载入的
+预算总额超过策略时都会在触达 provider 前 fail-closed。旧 state 缺字段时只迁移一次并原子保存。
+这防止本地测试进程通过重启放宽自己的费用/重试边界，不替代生产 Rust 的价格目录和事务账本。
+
 `motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和
 camera tracks，并固定线性位置、最近邻可见性和 relative-progress 重采样语义。构建器只校验
 外部检测结果，不调用姿态、物体或相机模型；真实模型接入和权重管理仍属于部署环境。

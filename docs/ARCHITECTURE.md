@@ -29,6 +29,12 @@ snapshot 也使用唯一临时文件、flush/fsync、原子 rename、OS 文件�
 submit、poll、cancel 会在 provider side effect 与结果落盘之间保持同一写者围栏，因此旧实例
 不能覆盖新 task、预算或 checkpoint。
 
+每个首次写入的 snapshot 同时固定内部 `execution_policy`：`budget_fen`、`price_fen`、
+`max_retries` 和 `timeout_polls`。恢复可以省略这些构造参数并使用持久化值，但任何显式冲突都会在
+provider I/O 前拒绝；非布尔整数范围、完整字段集和 `reserved_fen + spent_fen <= budget_fen` 也会
+fail-closed。旧 task-only snapshot 会在首次恢复时迁移这组策略并原子重发。该 policy 不属于公开
+Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略版本放进 Rust 的事务边界。
+
 ### 本地 FFmpeg 工作目录
 
 `FFmpegMediaProcessor` 不与 simulator state 混用，但同样避免以固定文件名表达“当前输出”。每个 encode
@@ -55,6 +61,9 @@ submit、poll、cancel 会在 provider side effect 与结果落盘之间保持�
 
 - [Temporal Activity idempotency](https://docs.temporal.io/activity-definition.md#idempotency)：
   可重试 Activity 需要稳定的外部幂等键。本仓将 `request_id` 作为 simulator 的重放键。
+- [Temporal Activity scheduled history（固定源码版本）](https://github.com/temporalio/api/blob/10a041c3eb639786707e2a7f5881fee26e7a5ef5/temporal/api/history/v1/message.proto#L420-L457)：
+  调度事件把 retry policy 与 timeout 属性保存在 history 中，说明恢复应以已落盘的执行策略为权威。
+  本仓没有 Temporal server/history replay，因此对构造参数冲突采用更保守的本地拒绝策略。
 - [Prefect flow-run state transition（固定源码版本）](https://github.com/PrefectHQ/prefect/blob/a37d448a4a6703e3c185bd397f56a7df06fb774d/src/prefect/server/models/flow_runs.py#L589-L656)：
   条件写入和行锁是 revision/fencing 的数据库实现参考。
 - [Dagster run retries](https://docs.dagster.io/deployment/execution/run-retries)：已物化输出可在

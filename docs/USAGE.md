@@ -283,6 +283,9 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 - 取消和超时是终态，重复调用保持幂等；为兼容 Rust `media-gateway-task-status/v1`，超时编码为 `state: failed`、`error: timeout`，而不是额外的 wire status。
 - 成功下载必须通过 base64 解码和 SHA-256 artifact 完整性校验。
 - 进程重启后从状态文件恢复未完成任务。
+- 首次实际持久化的 state 固定 `execution_policy`：`budget_fen`、`price_fen`、`max_retries` 和
+  `timeout_polls`。恢复时未传参数会重用它；显式冲突、非法数值或已超过该预算的 state 均在 provider
+  I/O 前拒绝。缺少字段的旧 state 只按首次恢复时给定值（其余使用默认值）迁移一次。
 
 模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
 
