@@ -116,7 +116,11 @@ state snapshot 仍先写同目录唯一临时文件、flush/fsync，再原子替
 
 首次实际写入的 simulator state 还会固定 `execution_policy`（预算、单任务价格、最大重试和
 poll 次数上限）。重启时省略这些构造参数会恢复该策略；显式传入不同值、非法数值，或载入的
-预算总额超过策略时都会在触达 provider 前 fail-closed。旧 state 缺字段时只迁移一次并原子保存。
+预算总额超过策略时都会在触达 provider 前 fail-closed。恢复还会重新汇总每个 task 的
+`reserved_fen`（旧终态 task 缺失该字段时按零处理），要求与顶层 `reserved_fen` 精确一致；不一致
+不会自动修复或覆盖原 state。未终态 task 的预留还必须等于持久化单价，终态 task 必须为零；只有旧
+终态记录可把缺失字段兼容地视为零。含未终态任务的旧 state 会由其唯一预留金额推导首次单价；显式
+冲突或多个历史预留价格会拒绝恢复，而不会静默重定价。旧 state 缺字段时只迁移一次并原子保存。
 这防止本地测试进程通过重启放宽自己的费用/重试边界，不替代生产 Rust 的价格目录和事务账本。
 
 `motion-track/v1` 是动作单元之外的 source-bound 派生轨迹格式，支持 actor joint、object 和

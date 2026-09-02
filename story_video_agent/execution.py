@@ -213,8 +213,10 @@ class TrustedCapabilitySimulator:
         self.state = self._load()
         state_was_persisted = self._state_fingerprint is not None
         normalized = self._normalize_state()
-        policy_migrated = self._bind_execution_policy(requested_policy)
         migrated = self._migrate_legacy_timeout_tasks()
+        # Retired timeout records no longer own a reservation. Normalize them
+        # before deriving a one-time policy price from any live legacy task.
+        policy_migrated = self._bind_execution_policy(requested_policy)
         migrated_submission_state = self._migrate_legacy_submission_states()
         self._validate_state_budget_totals()
         # Do not create an empty state file merely by constructing a simulator.
@@ -557,18 +559,29 @@ class TrustedCapabilitySimulator:
         """Bind constructor settings to durable state without silent overrides.
 
         Legacy snapshots did not contain an execution policy.  They inherit the
-        explicitly supplied settings (or current defaults) exactly once and are
-        immediately re-published by the caller.  A state that already has a
-        policy is authoritative: recovery may omit settings, but a conflicting
-        explicit setting would weaken or otherwise reinterpret existing work,
-        so it is rejected before provider I/O.
+        explicitly supplied settings (or current defaults) exactly once. An
+        outstanding legacy reservation is historical price evidence, so its
+        unique amount becomes the initial price unless the caller supplied the
+        same value. A state that already has a policy is authoritative:
+        recovery may omit settings, but a conflicting explicit setting would
+        weaken or otherwise reinterpret existing work, so it is rejected before
+        provider I/O.
         """
 
         if "execution_policy" not in self.state:
+            legacy_price = self._legacy_active_reservation_price()
+            requested_price = requested.get("price_fen")
+            if (legacy_price is not None and requested_price is not None
+                    and requested_price != legacy_price):
+                raise ValueError(
+                    "execution policy price_fen conflicts with legacy active task reservation"
+                )
             policy = {
                 field: requested.get(field, default)
                 for field, default in self.DEFAULT_EXECUTION_POLICY.items()
             }
+            if legacy_price is not None:
+                policy["price_fen"] = legacy_price
             policy = self._validate_execution_policy(policy)
             self.state["execution_policy"] = policy
             migrated = True
@@ -591,14 +604,68 @@ class TrustedCapabilitySimulator:
         self.timeout_polls = policy["timeout_polls"]
         return migrated
 
+    def _legacy_active_reservation_price(self) -> int | None:
+        """Return the single reservation price usable to migrate a legacy state.
+
+        Before ``execution_policy`` existed, a caller could restart the local
+        simulator with a different constructor price. If live reservations do
+        not all agree, no safe single price exists for the new durable policy;
+        fail before state publication rather than silently repricing work.
+        """
+
+        prices: set[int] = set()
+        for task in self.state["tasks"].values():
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            if task.get("state") in self.TERMINAL:
+                continue
+            reservation = task.get("reserved_fen", 0)
+            if (isinstance(reservation, bool) or not isinstance(reservation, int)
+                    or reservation <= 0):
+                raise ValueError("legacy active task must retain a positive reservation")
+            prices.add(reservation)
+        if len(prices) > 1:
+            raise ValueError("legacy active task reservations do not agree on a price")
+        return next(iter(prices), None)
+
     def _validate_state_budget_totals(self) -> None:
-        """Reject snapshots whose durable ledger already exceeds its policy."""
+        """Reject snapshots whose durable ledger is invalid or internally inconsistent.
+
+        ``reserved_fen`` is deliberately duplicated: it gives a cheap aggregate
+        for admission, while each task retains the reservation that must be
+        settled exactly once.  A recovered snapshot must make the two views
+        agree.  Silently rebuilding the aggregate would hide partial writes or
+        tampering and could let a later submission bypass the budget limit.
+        """
 
         reserved = self.state["reserved_fen"]
         spent = self.state["spent_fen"]
         if (isinstance(reserved, bool) or not isinstance(reserved, int) or reserved < 0
                 or isinstance(spent, bool) or not isinstance(spent, int) or spent < 0):
             raise ValueError("simulator state budget totals must be non-negative integers")
+        task_reserved = 0
+        for task in self.state["tasks"].values():
+            # Old terminal task records did not always retain a reservation
+            # field. Their only safe compatible interpretation is zero. Live
+            # tasks are created at one fixed execution-policy price, so an
+            # aggregate match alone is not sufficient: coordinated edits could
+            # otherwise lower both the detail and aggregate before admission.
+            reservation = task.get("reserved_fen", 0)
+            if (isinstance(reservation, bool) or not isinstance(reservation, int)
+                    or reservation < 0):
+                raise ValueError("simulator task reserved_fen must be a non-negative integer")
+            if task.get("state") in self.TERMINAL:
+                if reservation != 0:
+                    raise ValueError("simulator terminal task must not retain a reservation")
+            elif reservation != self.price_fen:
+                raise ValueError(
+                    "simulator non-terminal task reservation must match execution policy"
+                )
+            task_reserved += reservation
+        if task_reserved != reserved:
+            raise ValueError(
+                "simulator state task reservations do not match reserved_fen"
+            )
         if reserved + spent > self.budget_fen:
             raise ValueError("simulator state budget totals exceed execution policy")
 
@@ -825,11 +892,14 @@ class TrustedCapabilitySimulator:
         """Normalize pre-v1-compatible ``timed_out`` records during recovery."""
         changed = False
         for task in self.state.get("tasks", {}).values():
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
             if task.get("state") != "timed_out":
                 continue
             reservation = task.get("reserved_fen", 0)
             reserved_total = self.state.get("reserved_fen", 0)
-            if (not isinstance(reservation, int) or reservation < 0
+            if (isinstance(reservation, bool) or not isinstance(reservation, int)
+                    or reservation < 0 or isinstance(reserved_total, bool)
                     or not isinstance(reserved_total, int) or reserved_total < reservation):
                 raise ValueError("legacy timeout budget state is inconsistent")
             self.state["reserved_fen"] = reserved_total - reservation
@@ -864,7 +934,6 @@ class TrustedCapabilitySimulator:
         """Publish state while the caller owns ``_state_write_lock``."""
 
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = json.dumps(self.state, ensure_ascii=False, sort_keys=True).encode("utf-8")
         expected_fingerprint = self._state_fingerprint
         current_fingerprint = self._state_file_fingerprint()
         if current_fingerprint != expected_fingerprint:
@@ -872,6 +941,8 @@ class TrustedCapabilitySimulator:
             raise ConcurrentStateUpdateError(
                 "simulator state changed; recreate or retry from the current state"
             )
+        self._validate_state_budget_totals()
+        encoded = json.dumps(self.state, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._write_state_atomically(encoded)
         self._state_fingerprint = hashlib.sha256(encoded).hexdigest()
 

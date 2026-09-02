@@ -285,7 +285,11 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 - 进程重启后从状态文件恢复未完成任务。
 - 首次实际持久化的 state 固定 `execution_policy`：`budget_fen`、`price_fen`、`max_retries` 和
   `timeout_polls`。恢复时未传参数会重用它；显式冲突、非法数值或已超过该预算的 state 均在 provider
-  I/O 前拒绝。缺少字段的旧 state 只按首次恢复时给定值（其余使用默认值）迁移一次。
+  I/O 前拒绝。恢复会重新汇总 task 的 `reserved_fen`（旧终态 task 缺失该字段视为零），并要求精确等于
+  顶层 `reserved_fen`；不一致会拒绝且不改写原 state，不会由程序猜测性修复。缺少字段的旧 state
+  只按首次恢复时给定值（其余使用默认值）迁移一次。未终态 task 还必须恰好预留持久化单价，终态
+  task 必须为零；缺失预留字段仅对旧终态记录兼容。若旧 state 存在 live task，唯一历史预留额会
+  固定首次单价；显式不同价格或多个历史价格会在 I/O 前拒绝，避免静默重定价。
 
 模拟器输出不能证明真实 provider、真实视频编码或真实质量模型可用。
 

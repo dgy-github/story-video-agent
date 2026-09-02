@@ -493,6 +493,67 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(recovered.poll("r1")["state"], "succeeded")
         self.assertEqual(recovered.state["spent_fen"], 10)
 
+    def test_legacy_active_reservation_derives_the_first_persisted_price(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "events": [],
+            }},
+            "reserved_fen": 10,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        provider = FakeProvider({"r1": [{
+            "state": "succeeded", "content": base64.b64encode(b"legacy-default-price").decode(),
+        }]})
+
+        recovered = self.capability(provider)
+
+        self.assertEqual(recovered.price_fen, 10)
+        self.assertEqual(recovered.state["execution_policy"]["price_fen"], 10)
+        self.assertEqual(recovered.poll("r1")["state"], "succeeded")
+        self.assertEqual(recovered.state["spent_fen"], 10)
+
+    def test_legacy_active_reservation_rejects_a_conflicting_explicit_price(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 10, "artifact_ref": None,
+                "events": [],
+            }},
+            "reserved_fen": 10,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "conflicts with legacy active task reservation"):
+            self.capability(provider, price_fen=11)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_legacy_active_reservations_must_agree_before_policy_migration(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {
+                "r1": {"request_id": "r1", "state": "queued", "reserved_fen": 10},
+                "r2": {"request_id": "r2", "state": "running", "reserved_fen": 20},
+            },
+            "reserved_fen": 30,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "do not agree on a price"):
+            self.capability(provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
     def test_invalid_execution_policy_is_rejected_before_state_or_provider_io(self):
         invalid_policies = (
             {"budget_fen": -1},
@@ -516,10 +577,16 @@ class ExecutionTests(unittest.TestCase):
     def test_persisted_state_over_execution_policy_budget_is_rejected(self):
         state_path = self.root / "state.json"
         state_path.write_text(json.dumps({
-            "tasks": {}, "reserved_fen": 80, "spent_fen": 21,
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 80, "artifact_ref": None,
+                "submission_state": "submitted", "cancel_requested": False,
+                "events": ["submitted"],
+            }},
+            "reserved_fen": 80, "spent_fen": 21,
             "runs": {}, "completed_runs": {},
             "execution_policy": {
-                "budget_fen": 100, "price_fen": 10,
+                "budget_fen": 100, "price_fen": 80,
                 "max_retries": 1, "timeout_polls": 2,
             },
         }), encoding="utf-8")
@@ -531,6 +598,187 @@ class ExecutionTests(unittest.TestCase):
 
         self.assertEqual(provider.polls, {})
         self.assertEqual(state_path.read_bytes(), before)
+
+    def test_recovery_rejects_task_reservation_ledger_mismatches_before_provider_io(self):
+        state_path = self.root / "state.json"
+        base_task = {
+            "request_id": "r1", "state": "queued", "poll_count": 0,
+            "retry_count": 0, "reserved_fen": 80, "artifact_ref": None,
+            "submission_state": "submitted", "cancel_requested": False,
+            "events": ["submitted"],
+        }
+        policy = {
+            "budget_fen": 100, "price_fen": 80,
+            "max_retries": 1, "timeout_polls": 2,
+        }
+        for top_level_reservation in (0, 90):
+            with self.subTest(top_level_reservation=top_level_reservation):
+                state_path.write_text(json.dumps({
+                    "tasks": {"r1": base_task},
+                    "reserved_fen": top_level_reservation,
+                    "spent_fen": 0,
+                    "runs": {},
+                    "completed_runs": {},
+                    "execution_policy": policy,
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                provider = mock.Mock(spec=FakeProvider)
+
+                with self.assertRaisesRegex(ValueError, "task reservations do not match"):
+                    self.capability(provider)
+
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_recovery_accepts_matching_task_reservation_ledger(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "poll_count": 0,
+                "retry_count": 0, "reserved_fen": 80, "artifact_ref": None,
+                "submission_state": "submitted", "cancel_requested": False,
+                "events": ["submitted"],
+            }},
+            "reserved_fen": 80,
+            "spent_fen": 0,
+            "runs": {},
+            "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 80,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = FakeProvider({"r1": [{
+            "state": "succeeded", "content": base64.b64encode(b"ledger-video").decode(),
+        }]})
+
+        recovered = self.capability(provider)
+        self.assertEqual(provider.polls, {})
+        self.assertEqual(state_path.read_bytes(), before)
+        task = recovered.poll("r1")
+
+        self.assertEqual(task["state"], "succeeded")
+        self.assertEqual(provider.polls, {"r1": 1})
+        self.assertEqual(recovered.state["reserved_fen"], 0)
+        self.assertEqual(recovered.state["spent_fen"], 80)
+
+    def test_recovery_rejects_invalid_task_reservation_before_provider_io(self):
+        state_path = self.root / "state.json"
+        policy = {
+            "budget_fen": 100, "price_fen": 10,
+            "max_retries": 1, "timeout_polls": 2,
+        }
+        for reservation in (True, -1, "10"):
+            with self.subTest(reservation=reservation):
+                state_path.write_text(json.dumps({
+                    "tasks": {"r1": {
+                        "request_id": "r1", "state": "queued", "poll_count": 0,
+                        "retry_count": 0, "reserved_fen": reservation, "artifact_ref": None,
+                        "submission_state": "submitted", "cancel_requested": False,
+                        "events": ["submitted"],
+                    }},
+                    "reserved_fen": 0,
+                    "spent_fen": 0,
+                    "runs": {},
+                    "completed_runs": {},
+                    "execution_policy": policy,
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                provider = mock.Mock(spec=FakeProvider)
+
+                with self.assertRaisesRegex(ValueError, "task reserved_fen"):
+                    self.capability(provider)
+
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_recovery_rejects_live_task_reservations_that_do_not_match_policy(self):
+        state_path = self.root / "state.json"
+        policy = {
+            "budget_fen": 100, "price_fen": 80,
+            "max_retries": 1, "timeout_polls": 2,
+        }
+        for reservation in (None, 0, 1, 79):
+            with self.subTest(reservation=reservation):
+                task = {
+                    "request_id": "r1", "state": "queued", "poll_count": 0,
+                    "retry_count": 0, "artifact_ref": None,
+                    "submission_state": "submitted", "cancel_requested": False,
+                    "events": ["submitted"],
+                }
+                if reservation is not None:
+                    task["reserved_fen"] = reservation
+                state_path.write_text(json.dumps({
+                    "tasks": {"r1": task},
+                    "reserved_fen": 0 if reservation is None else reservation,
+                    "spent_fen": 0,
+                    "runs": {},
+                    "completed_runs": {},
+                    "execution_policy": policy,
+                }), encoding="utf-8")
+                before = state_path.read_bytes()
+                provider = mock.Mock(spec=FakeProvider)
+
+                with self.assertRaisesRegex(ValueError, "non-terminal task reservation"):
+                    self.capability(provider)
+
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_recovery_rejects_a_terminal_task_that_retains_a_reservation(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "succeeded", "poll_count": 1,
+                "retry_count": 0, "reserved_fen": 80, "artifact_ref": None,
+                "submission_state": "submitted", "cancel_requested": False,
+                "events": ["submitted", "succeeded"],
+            }},
+            "reserved_fen": 80,
+            "spent_fen": 0,
+            "runs": {},
+            "completed_runs": {},
+            "execution_policy": {
+                "budget_fen": 100, "price_fen": 80,
+                "max_retries": 1, "timeout_polls": 2,
+            },
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "terminal task must not retain"):
+            self.capability(provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_save_rejects_an_in_memory_task_reservation_ledger_mismatch(self):
+        cap = self.capability(price_fen=80, budget_fen=100)
+        cap.submit({"request_id": "r1"})
+        state_path = self.root / "state.json"
+        before = state_path.read_bytes()
+        cap.state["reserved_fen"] = 0
+
+        with self.assertRaisesRegex(ValueError, "task reservations do not match"):
+            cap._save()
+
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_legacy_task_missing_reservation_is_zero_only_when_top_level_is_zero(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {"request_id": "r1", "state": "succeeded"}},
+            "reserved_fen": 0,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+
+        recovered = self.capability()
+
+        self.assertEqual(recovered.poll("r1")["state"], "succeeded")
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["reserved_fen"], 0)
+        self.assertNotIn("reserved_fen", persisted["tasks"]["r1"])
 
     def test_invalid_persisted_execution_policy_is_rejected_before_provider_io(self):
         invalid_policies = (
@@ -563,8 +811,10 @@ class ExecutionTests(unittest.TestCase):
     def test_legacy_task_without_fingerprint_cannot_be_resubmitted(self):
         state_path = self.root / "state.json"
         state_path.write_text(json.dumps({
-            "tasks": {"r1": {"request_id": "r1", "state": "queued"}},
-            "reserved_fen": 0,
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "queued", "reserved_fen": 100,
+            }},
+            "reserved_fen": 100,
             "spent_fen": 0,
         }), encoding="utf-8")
         cap = self.capability()
@@ -643,6 +893,26 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(provider.polls, {})
         persisted = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["tasks"]["r1"]["state"], "failed")
+
+    def test_legacy_timeout_boolean_reservation_is_rejected_without_rewriting_state(self):
+        state_path = self.root / "state.json"
+        state_path.write_text(json.dumps({
+            "tasks": {"r1": {
+                "request_id": "r1", "state": "timed_out", "poll_count": 2,
+                "retry_count": 0, "reserved_fen": True, "artifact_ref": None,
+                "events": ["submitted", "running", "timed_out"],
+            }},
+            "reserved_fen": 1,
+            "spent_fen": 0,
+        }), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "legacy timeout budget state is inconsistent"):
+            self.capability(provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
 
     def test_state_recovers_after_restart(self):
         cap = self.capability(FakeProvider({"r1": [{"state": "running"}]}))

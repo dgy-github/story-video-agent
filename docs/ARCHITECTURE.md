@@ -32,7 +32,11 @@ submit、poll、cancel 会在 provider side effect 与结果落盘之间保持�
 每个首次写入的 snapshot 同时固定内部 `execution_policy`：`budget_fen`、`price_fen`、
 `max_retries` 和 `timeout_polls`。恢复可以省略这些构造参数并使用持久化值，但任何显式冲突都会在
 provider I/O 前拒绝；非布尔整数范围、完整字段集和 `reserved_fen + spent_fen <= budget_fen` 也会
-fail-closed。旧 task-only snapshot 会在首次恢复时迁移这组策略并原子重发。该 policy 不属于公开
+fail-closed。恢复还会将每个 task 的 `reserved_fen`（缺失旧终态字段按零）汇总，并要求它精确等于顶层
+`reserved_fen`；未终态 task 必须保留固定 policy 单价，终态 task 必须为零。遇到不一致不自动重建
+aggregate，以免掩盖部分写入或状态篡改；缺失预留字段只对旧终态记录兼容地视为零。若旧 snapshot 仍有
+live task，则唯一的历史预留额会成为首次固定单价；显式价格冲突或多个历史价格一律拒绝，而不静默
+重定价。旧 task-only snapshot 会在首次恢复时迁移这组策略并原子重发。该 policy 不属于公开
 Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略版本放进 Rust 的事务边界。
 
 ### 本地 FFmpeg 工作目录
