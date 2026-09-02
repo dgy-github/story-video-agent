@@ -12,6 +12,7 @@ from .scene_constraints import assess_scene_control, validate_scene_control_bund
 from .observations import observations_to_scene_bundle
 from .admission import validate_generation_admission
 from .control_plan import build_control_plan, normalize_rust_video_request
+from .pipeline_validation import validate_video_pipeline
 
 
 class VideoPromptWorkflow:
@@ -291,7 +292,11 @@ class VideoPromptWorkflow:
             result["control_plans"] = [{"stage": "coarse_generation", "plan": coarse_control_plan}]
             if fine_control_plan is not None:
                 result["control_plans"].append({"stage": "fine_generation", "plan": fine_control_plan})
-        return result
+        # The planner and executor share the same semantic boundary.  This
+        # catches an accidental builder regression at its source and ensures a
+        # caller sees the exact immutable shape that execution will later
+        # accept; the validator is pure and does not contact a provider.
+        return validate_video_pipeline(result)
 
     @staticmethod
     def _validate_route(provider: str, model: str) -> None:

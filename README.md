@@ -14,6 +14,13 @@ Rust trusted capability / story-runtime 承担。
 对齐失败回到裁剪，动作质量或画面伪影失败进入补段。缺失或非法指标按 fail-closed
 处理，不会生成精生成请求。
 
+执行入口会先运行纯 `validate_video_pipeline()` 预检，再进行预算预留、checkpoint 写入或
+provider 调用。预检固定四个阶段的顺序，验证阶段 request ID、质量门禁、粗/精请求的不可变图片与
+故事 span、路由与 v2 控制计划绑定；手工篡改或不完整的 pipeline 会以零 simulator provider、预算和
+checkpoint 副作用拒绝。每个 coarse/fine control plan 都独立绑定自己的 request，且当前 v2 要求两者携带
+完全相同的 controls，避免质量门禁批准一套约束、精生成却执行另一套。阶段专属细化需要新的版本化
+refinement/re-evaluation contract。该预检不执行媒体处理，也不代表真实 provider 或 Rust capability 已运行。
+
 图片必须是 `artifact://sha256/<digest>` 引用，故事输入必须有至少一个稳定 span；不接收
 本地路径，不覆盖已有视频产物。裁剪、补段和质量评估在这里仅形成计划，实际媒体处理、
 供应商调用、费用控制和不可变产物存储仍由可信 Rust 能力执行。

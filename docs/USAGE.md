@@ -61,6 +61,14 @@ pipeline = workflow.build_pipeline(
 
 达标时 `pipeline["fine_request"]` 才非空，默认路由为 `kling/kling-video`。返回值是 intent，不是视频文件；必须交给可信 Rust capability 或显式 adapter 执行。
 
+如果 pipeline 会跨进程存储、传输或人工编辑，应在提交前显式调用 `validate_video_pipeline(pipeline)`。执行器也会
+强制执行同一预检：四个阶段必须完整有序，裁剪/补段/质量/精生成必须绑定到同一粗 request，质量通过与
+`fine_request` 必须同时成立，粗/精请求必须使用同一不可变图片和 story spans。受控 v2 pipeline 还要求
+所有 companion control plan 的哈希有效，且当前 v2 要求 coarse/fine controls 完全一致；阶段专属细化需先
+设计新的 refinement/re-evaluation contract。预检失败时，新建或未完成模拟 run
+不会写 checkpoint、预留预算或触达 fake provider；这只是本地 fail-closed 行为，不是真实 Wan、可灵或 Rust
+执行的证明。
+
 ### Artifact 驱动的本地模拟执行
 
 `run_simulated_artifact_pipeline()` 是普通模拟器的血缘增强版。新建或未完成的 run 要求显式模拟 capability

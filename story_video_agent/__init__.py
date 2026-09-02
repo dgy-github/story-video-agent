@@ -41,6 +41,7 @@ from .run_journal import (
     CHECKPOINT_SCHEMA, build_run_checkpoint, validate_run_checkpoint,
     validate_run_checkpoint_transition,
 )
+from .pipeline_validation import PIPELINE_SCHEMAS, validate_video_pipeline
 
 __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status", "map_provider_error",
            "ArtifactStore", "ConcurrentStateUpdateError", "FakeProvider", "TrustedCapabilitySimulator",
@@ -79,3 +80,4 @@ __all__.extend(["ADMISSION_FACTORS", "ADMISSION_SCHEMA", "FACTOR_STATES",
 __all__.append("quality_to_admission_factor")
 __all__.extend(["CHECKPOINT_SCHEMA", "build_run_checkpoint", "validate_run_checkpoint",
                 "validate_run_checkpoint_transition"])
+__all__.extend(["PIPELINE_SCHEMAS", "validate_video_pipeline"])

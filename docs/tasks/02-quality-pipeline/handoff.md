@@ -34,3 +34,15 @@ task 已带 due 却缺 policy、已声明策略却缺 live due 或 terminal due 
 数据库事务、真实 provider deadline/幂等、Rust trusted capability 或 Wan/可灵/部署验证。当前调度回归、
 最终提交和远端运行状态必须以写入时及后续工作树测试、Git 和 CI 的新证据为准；本条历史记录本身不替代
 这些证据，也不表示已经部署。
+
+2026-09-02 执行前完整 pipeline 预检：新增纯 `validate_video_pipeline()`，在同步模拟执行、artifact
+模拟执行以及 active/new run 的取消意图落盘前强制运行。它要求固定四阶段顺序，校验 crop/supplement/quality/
+fine 到 coarse request 的绑定、质量门禁和 retry history、路由/tier/project、补段范围、v2 companion control
+plan 以及 coarse/fine 的不可变图片与 story span 一致性。v1 根级 scene/action controls 不再以未绑定元数据
+形式进入执行，必须使用 v2 hash-bound plan；v2 粗/精各自校验 hash-bound controls 且当前必须完全相同，避免
+质量门禁评估的约束被 fine-only replacement 丢弃。阶段专属细化需先定义版本化 refinement/re-evaluation contract，
+不能以未定义的 controls 替换绕过当前门禁。
+畸形的新建或未完成 pipeline 会在 provider、预算、state/checkpoint 副作用前 fail-closed；终态 replay 保持原有
+immutable pipeline hash 冲突诊断优先级。回归覆盖缺失阶段字段、错误 source link、失败质量却伪造 fine、替换
+fine 的图片来源和 malformed cancel 零副作用。该验证只证明 Python 本地模拟边界，不证明真实 Wan/可灵、Rust、
+质量模型、远端 CI 或部署已经运行。

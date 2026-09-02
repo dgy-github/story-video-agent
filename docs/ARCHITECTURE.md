@@ -5,6 +5,19 @@
 
 ## 当前不变量
 
+在任何 simulator checkpoint、预算预留或 provider side effect 之前，执行入口必须通过纯
+`validate_video_pipeline()` 预检。它要求粗生成、裁剪、补段、质量评估四阶段完整且有序，所有
+`source_request_id` 指向同一粗请求，质量结果/返工历史与 `fine_request` 一致；精请求还必须保留同一
+不可变图片与 story span。v2 额外要求 coarse/fine 各自的 hash-bound control plan 都可验证且携带完全相同的
+controls；单个计划 hash 不能证明 fine-only replacement 保留了质量门禁实际评估的约束。阶段专属细化需要新的
+版本化 refinement/re-evaluation contract。当前 wire 格式没有可验证的 prompt 派生字段，因而
+不能从这个预检证明 fine prompt 的语义等价；生产 Rust capability 需要通过版本化 companion contract 补齐
+该语义绑定。
+
+预检只做内存中的验证和 deep copy。对于新建或未完成 run，畸形 pipeline 被拒绝时不得创建 simulator
+task、修改预算、保存 checkpoint 或触达 provider；已完成 run 的只读 replay 仍先核对 immutable pipeline hash，
+不重新协商或执行 side effect。
+
 一次 provider 任务的本地生命周期按以下顺序落盘：
 
 ```text

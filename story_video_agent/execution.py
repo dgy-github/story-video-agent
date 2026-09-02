@@ -28,6 +28,7 @@ from .artifact_lineage import (
     validate_video_run,
 )
 from .control_plan import validate_pipeline_control_plans
+from .pipeline_validation import validate_video_pipeline
 from .run_journal import (
     build_run_checkpoint,
     validate_run_checkpoint,
@@ -1413,7 +1414,14 @@ class TrustedCapabilitySimulator:
 def _prepare_pipeline_requests(
     pipeline: dict[str, Any], runtime_capabilities: Any,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
-    """Validate wire shape and bind every v2 plan before submitting anything."""
+    """Validate the whole pipeline and bind every v2 plan before submit.
+
+    Request-level Rust validation alone is insufficient here: the crop,
+    supplement, quality, and fine-request links can otherwise be modified
+    after planning and only fail after a coarse provider task has consumed
+    budget.  The pure semantic validator runs before this function returns a
+    request that a caller can submit.
+    """
 
     if isinstance(runtime_capabilities, (str, bytes)):
         raise ValueError("runtime_capabilities must be an iterable of strings")
@@ -1423,17 +1431,10 @@ def _prepare_pipeline_requests(
         runtime_capabilities = tuple(runtime_capabilities)
     except TypeError as exc:
         raise ValueError("runtime_capabilities must be an iterable of strings") from exc
-    if not isinstance(pipeline, dict):
-        raise ValueError("pipeline must be an object")
+    pipeline = validate_video_pipeline(pipeline)
     schema = pipeline.get("schema")
-    if schema not in {"video-generation-pipeline/v1", "video-generation-pipeline/v2"}:
-        raise ValueError("supported video-generation-pipeline schema required")
-    stages = pipeline.get("stages")
-    if not isinstance(stages, list) or len(stages) < 1 or not isinstance(stages[0], dict):
-        raise ValueError("pipeline coarse generation stage is invalid")
+    stages = pipeline["stages"]
     coarse = stages[0].get("request")
-    if not isinstance(coarse, dict):
-        raise ValueError("pipeline coarse generation request is invalid")
     if schema == "video-generation-pipeline/v1":
         if any(name in coarse for name in ("scene_control_bundle", "action_control_bundle")):
             raise ValueError("embedded controls require video-generation-pipeline/v2")
@@ -1474,6 +1475,11 @@ def run_simulated_pipeline(
     negotiated runtime; that token is simulation input, not deployment proof.
     """
 
+    # Keep the checked, deep-copied representation for the remainder of this
+    # synchronous execution too.  Otherwise another holder of the caller's
+    # mutable dictionary could alter a downstream stage after request-level
+    # preparation but before this function reaches it.
+    pipeline = validate_video_pipeline(pipeline)
     coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
         pipeline, runtime_capabilities,
     )
@@ -1600,6 +1606,13 @@ def run_simulated_artifact_pipeline(
             # marker without re-negotiating a live control-plan capability.
             controls_simulated=pipeline.get("schema") == "video-generation-pipeline/v2",
         )
+
+    # Validate every stage/link before either checkpoint or provider-related
+    # side effect.  This makes a hand-edited malformed active/new pipeline
+    # reject with zero simulator task/budget writes rather than failing after
+    # coarse work. Terminal replay deliberately checks its immutable pipeline
+    # hash first, above, so callers retain the established conflict diagnostic.
+    pipeline = validate_video_pipeline(pipeline)
 
     coarse, coarse_preparation, fine_preparation = _prepare_pipeline_requests(
         pipeline, capabilities,
@@ -2040,11 +2053,29 @@ def cancel_simulated_artifact_pipeline(
 ) -> dict[str, Any]:
     """Request durable cancellation and close the run with a cancelled receipt."""
 
+    if not isinstance(pipeline, dict):
+        raise ValueError("pipeline must be an object")
+
+    # A completed run has no mutable cancellation state. Delegate it directly
+    # to the replay entry point so its immutable pipeline-hash conflict keeps
+    # precedence over a malformed alternate payload, preserving idempotent
+    # replay diagnostics.
+    if capability.get_completed_video_run_record(run_id) is not None:
+        return run_simulated_artifact_pipeline(
+            pipeline, capability, runtime_capabilities=runtime_capabilities,
+            run_id=run_id, source_image_mime_type=source_image_mime_type,
+            evaluator_id=evaluator_id, evaluator_version=evaluator_version,
+        )
+
+    # A cancel intent is durable state. Validate the supplied active/new
+    # pipeline before changing it, otherwise a malformed caller payload could
+    # cancel an active run before normal resume discovers its bad stage linkage.
+    pipeline = validate_video_pipeline(pipeline)
+
     # Cancellation of an already terminal run is an idempotent read.  Delegate
     # to the normal resume entry point so it still proves the supplied
     # pipeline matches the terminal manifest before returning it.
-    if capability.get_completed_video_run_record(run_id) is None:
-        capability.request_run_cancel(run_id)
+    capability.request_run_cancel(run_id)
     return run_simulated_artifact_pipeline(
         pipeline, capability, runtime_capabilities=runtime_capabilities,
         run_id=run_id, source_image_mime_type=source_image_mime_type,
