@@ -6,6 +6,7 @@ documented local endpoints and never manages credentials or cloud billing.
 from __future__ import annotations
 import json
 import math
+import os
 from urllib import parse as http_parse
 from urllib import request as http_request, error as http_error
 
@@ -71,6 +72,20 @@ class ComfyUIAdapter:
         # fails closed instead of allowing a workflow/history result to route
         # a request away from the explicit ComfyUI deployment.
         self._opener = http_request.build_opener(_NoRedirect())
+
+    @classmethod
+    def from_environment(cls, *, timeout: float = 10.0, **kwargs) -> "ComfyUIAdapter":
+        """Construct from deployment-scoped environment variables.
+
+        ``MINIMAX_H3_COMFYUI_BASE_URL`` is required. ``MINIMAX_H3_COMFYUI_TOKEN``
+        is optional (an empty value is preserved for ComfyUI-Login deployments
+        that require ``?token=``). Secrets are never included in diagnostics.
+        """
+        base_url = os.environ.get("MINIMAX_H3_COMFYUI_BASE_URL")
+        if not base_url:
+            raise ValueError("MINIMAX_H3_COMFYUI_BASE_URL is required")
+        return cls(base_url, timeout=timeout,
+                   token=os.environ.get("MINIMAX_H3_COMFYUI_TOKEN"), **kwargs)
 
     @staticmethod
     def _read_limited(response, limit: int) -> bytes:

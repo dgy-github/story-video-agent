@@ -3,6 +3,7 @@ import io
 import json
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -88,6 +89,16 @@ class HttpAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             adapter.submit({})
         self.assertIn("/prompt?token=tok%20en", self.server.last_path)
+
+    def test_from_environment_requires_base_url(self):
+        with mock.patch.dict("os.environ", {}, clear=True), self.assertRaises(ValueError):
+            ComfyUIAdapter.from_environment()
+        with mock.patch.dict("os.environ", {
+            "MINIMAX_H3_COMFYUI_BASE_URL": "http://127.0.0.1",
+            "MINIMAX_H3_COMFYUI_TOKEN": "",
+        }, clear=True):
+            adapter = ComfyUIAdapter.from_environment()
+            self.assertEqual(adapter.token, "")
 
     def test_rejects_unsafe_download_path(self):
         for path in (
