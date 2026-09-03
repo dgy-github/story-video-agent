@@ -276,6 +276,16 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 
 ### ComfyUI
 
+MiniMax H3 质量基线（默认配置）：
+
+```text
+864×480
+124 frames
+24fps
+20 steps
+turbo=false
+```
+
 `ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。可选 `token=` 参数会以 URL 查询参数附加到每个请求；建议从环境变量读取，代码和日志不得硬编码。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL，不能包含空白或控制字符；适配器拒绝重定向，因而请求不会静默离开显式配置的 ComfyUI 端点。成功和错误控制面响应均限制为默认 2 MiB，下载默认限制为 512 MiB，畸形 JSON、非对象响应和超限错误正文都会 fail-closed。
 
 可用 `ComfyUIAdapter.from_environment()` 读取 `MINIMAX_H3_COMFYUI_BASE_URL`（必填）和
