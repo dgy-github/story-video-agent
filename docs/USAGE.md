@@ -276,9 +276,9 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
 
 ### ComfyUI
 
-`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL，不能包含空白或控制字符；适配器拒绝重定向，因而请求不会静默离开显式配置的 ComfyUI 端点。成功和错误控制面响应均限制为默认 2 MiB，下载默认限制为 512 MiB，畸形 JSON、非对象响应和超限错误正文都会 fail-closed。
+`ComfyUIAdapter` 只面向显式传入的自托管 `base_url`，调用 `/prompt`、`/history/{id}`、`/view` 和 `/interrupt`。可选 `token=` 参数会以 URL 查询参数附加到每个请求；建议从环境变量读取，代码和日志不得硬编码。`base_url` 必须是无凭据、query 或 fragment 的绝对 HTTP(S) URL，不能包含空白或控制字符；适配器拒绝重定向，因而请求不会静默离开显式配置的 ComfyUI 端点。成功和错误控制面响应均限制为默认 2 MiB，下载默认限制为 512 MiB，畸形 JSON、非对象响应和超限错误正文都会 fail-closed。
 
-输出下载只接受适配器生成的规范 `/view?filename=...&subfolder=...&type=...` 引用，且会拒绝路径穿越、ComfyUI `[input]`/`[output]`/`[temp]` 注解、控制字符、Windows 设备别名和非 `output`/`temp` 命名空间。`output_reference()` 会先跨全部节点查找视频候选（旧版 `gifs`/`videos`，或当前 ComfyUI `images` 的 `animated` 标记/视频后缀），再回退到普通图片，避免预览图遮住最终视频。该规则参考固定版本的 [ComfyUI `SavedImages` UI 序列化](https://github.com/Comfy-Org/ComfyUI/blob/3216c62e9962c3babd28a4dfea6e5aef50b8fe16/comfy_api/latest/_ui.py#L44-L55)；自定义节点仍可能有非标准 history 字段。`build_video_workflow()` 中的 checkpoint 名称是部署占位符，服务器必须自行配置 Wan/LTX 等实际节点和模型；本项目不下载权重、不启动 GPU 服务。
+输出下载只接受适配器生成的规范 `/view?filename=...&subfolder=...&type=...` 引用，且会拒绝路径穿越、ComfyUI `[input]`/`[output]`/`[temp]` 注解、控制字符、Windows 设备别名和非 `output`/`temp` 命名空间。`output_reference()` 会先跨全部节点查找视频候选（旧版 `gifs`/`videos`，或当前 ComfyUI `images` 的 `animated` 标记/视频后缀），再回退到普通图片，避免预览图遮住最终视频。该规则参考固定版本的 [ComfyUI `SavedImages` UI 序列化](https://github.com/Comfy-Org/ComfyUI/blob/3216c62e9962c3babd28a4dfea6e5aef50b8fe16/comfy_api/latest/_ui.py#L44-L55)；自定义节点仍可能有非标准 history 字段。`build_minimax_h3_workflow()` 提供 MiniMax H3 T2V graph（默认 864×480、124 帧、24fps、turbo 8 步），`turbo=False` 时移除 LoRA 并使用 20 步；它只生成 payload，不证明服务器模型已安装或真实视频质量。项目不下载权重、不启动 GPU 服务。
 
 ## 7. 失败、预算与恢复
 
@@ -298,6 +298,15 @@ relative-progress）。构建器不运行任何模型；它只是未来视频约
    只按首次恢复时给定值（其余使用默认值）迁移一次。未终态 task 还必须恰好预留持久化单价，终态
    task 必须为零；缺失预留字段仅对旧终态记录兼容。若旧 state 存在 live task，唯一历史预留额会
    固定首次单价；显式不同价格或多个历史价格会在 I/O 前拒绝，避免静默重定价。
+- 每个 task 会作为完整生命周期快照校验：task map key 必须匹配 `request_id`，状态只能为
+  `queued`/`running`/`succeeded`/`failed`/`cancelled`，poll/retry 计数必须是受策略约束的非负整数，
+  events 必须是非空字符串列表；提交/取消标记、artifact、失败原因和请求 fingerprint 必须与该终态一致。
+  当前格式 state 的任一不一致会在恢复或 submit/poll/cancel/checkpoint/state 写入前以零 provider I/O
+  拒绝，并保留原 state 文件；最早的无执行/调度策略 task-only state 才允许一次性补足可推导的默认字段。
+  已有 `scheduling_policy` 却缺 `execution_policy` 时不会按调用方默认预算、重试或超时策略重绑；任一
+  持久策略下的 retired `timed_out` 状态同样会 fail-closed。带 request/idempotency fingerprint 与 due time
+  的当前 task 必须保留 submission/cancel intent，terminal event 必须以该 task state 收尾；这只校验最小的
+  生命周期事实，不是完整 event grammar 或 state 文件防篡改机制。
 
 ### 非阻塞轮询与 durable due time（仅本地 simulator）
 

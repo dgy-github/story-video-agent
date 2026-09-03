@@ -23,6 +23,7 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
     def do_POST(self):
+        self.server.last_path = self.path
         size = int(self.headers.get("Content-Length", 0)); self.server.last = json.loads(self.rfile.read(size) or b"{}")
         if self.path == "/redirect" or self.path.startswith("/view?filename=redirect.mp4&"):
             self.send_response(302); self.send_header("Location", "/redirected"); self.end_headers(); return
@@ -78,6 +79,15 @@ class HttpAdapterTests(unittest.TestCase):
         path, _ = self.adapter.output_reference(history)
         self.assertEqual(self.adapter.download(path), b"fake-bytes")
         self.adapter.cancel(pid)
+
+    def test_optional_token_is_attached_to_all_requests(self):
+        adapter = ComfyUIAdapter(
+            f"http://127.0.0.1:{self.server.server_port}", token="tok en"
+        )
+        # The fake server accepts the request but records the exact escaped query.
+        with self.assertRaises(RuntimeError):
+            adapter.submit({})
+        self.assertIn("/prompt?token=tok%20en", self.server.last_path)
 
     def test_rejects_unsafe_download_path(self):
         for path in (

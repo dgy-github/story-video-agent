@@ -508,6 +508,10 @@ class ExecutionTests(unittest.TestCase):
         cap.submit({"request_id": "r1"})
 
         persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            persisted["state_format"],
+            TrustedCapabilitySimulator.STATE_FORMAT,
+        )
         self.assertEqual(persisted["execution_policy"], {
             "budget_fen": 250,
             "price_fen": 25,
@@ -746,6 +750,39 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(resumed["state"], "succeeded")
         self.assertEqual(provider.poll_calls, 2)
 
+    def test_timeout_provisional_attempt_recovers_without_a_second_provider_poll(self):
+        clock = ManualClock(8_000)
+        provider = FakeProvider({"r1": [{"state": "running"}]})
+        cap = self.capability(provider, clock_ms=clock, timeout_polls=1)
+        cap.submit({"request_id": "r1"})
+        self.assertEqual(cap.poll("r1")["poll_count"], 1)
+
+        state_path = self.root / "state.json"
+        snapshot = json.loads(state_path.read_text(encoding="utf-8"))
+        snapshot["tasks"]["r1"]["poll_count"] = 2
+        state_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        resumed_provider = mock.Mock(spec=FakeProvider)
+        recovered = self.capability(resumed_provider, clock_ms=clock, timeout_polls=1)
+
+        timed_out = recovered.poll("r1")
+        self.assertEqual(timed_out["state"], "failed")
+        self.assertEqual(timed_out["error"], "timeout")
+        self.assertEqual(timed_out["poll_count"], 2)
+        self.assertEqual(resumed_provider.mock_calls, [])
+
+    def test_provider_blank_or_non_string_error_is_normalized(self):
+        for index, raw_error in enumerate((None, False, 0, {}, " ")):
+            with self.subTest(raw_error=raw_error):
+                provider = FakeProvider({"r1": [{"state": "failed", "error": raw_error}]})
+                capability = TrustedCapabilitySimulator(
+                    self.root / f"provider-error-{index}.json", self.store, provider,
+                    max_retries=0,
+                )
+                capability.submit({"request_id": "r1"})
+                task = capability.poll("r1")
+                self.assertEqual(task["state"], "failed")
+                self.assertEqual(task["error"], "provider_error")
+
     def test_transient_retry_uses_exponential_backoff_cap_and_survives_restart(self):
         clock = ManualClock(7_000)
         provider = FakeProvider({"r1": [
@@ -933,6 +970,22 @@ class ExecutionTests(unittest.TestCase):
         provider = mock.Mock(spec=FakeProvider)
 
         with self.assertRaisesRegex(ValueError, "next_poll_at_epoch_ms"):
+            TrustedCapabilitySimulator(state_path, self.store, provider)
+
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_scheduler_state_missing_execution_policy_fails_closed_without_rebinding(self):
+        state_path = self.root / "missing-execution-policy.json"
+        seed = TrustedCapabilitySimulator(state_path, self.store, FakeProvider())
+        seed.submit({"request_id": "r1"})
+        snapshot = json.loads(state_path.read_text(encoding="utf-8"))
+        snapshot.pop("execution_policy")
+        state_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        before = state_path.read_bytes()
+        provider = mock.Mock(spec=FakeProvider)
+
+        with self.assertRaisesRegex(ValueError, "execution_policy"):
             TrustedCapabilitySimulator(state_path, self.store, provider)
 
         self.assertEqual(provider.mock_calls, [])
@@ -1327,6 +1380,12 @@ class ExecutionTests(unittest.TestCase):
         persisted = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(persisted["reserved_fen"], 0)
         self.assertNotIn("reserved_fen", persisted["tasks"]["r1"])
+        self.assertEqual(persisted["tasks"]["r1"]["poll_count"], 0)
+        self.assertEqual(persisted["tasks"]["r1"]["retry_count"], 0)
+        self.assertEqual(persisted["tasks"]["r1"]["events"], [])
+        self.assertIsNone(persisted["tasks"]["r1"]["artifact_ref"])
+        self.assertEqual(persisted["tasks"]["r1"]["submission_state"], "submitted")
+        self.assertFalse(persisted["tasks"]["r1"]["cancel_requested"])
 
     def test_invalid_persisted_execution_policy_is_rejected_before_provider_io(self):
         invalid_policies = (
@@ -1471,6 +1530,126 @@ class ExecutionTests(unittest.TestCase):
         ]}))
         self.assertEqual(recovered.poll("r1")["state"], "succeeded")
         self.assertEqual(self.store.get(recovered.state["tasks"]["r1"]["artifact_ref"]), b"recovered")
+
+    def test_current_task_lifecycle_corruption_fails_closed_before_provider_io(self):
+        """Current-format task fields are validated as one recovery invariant."""
+
+        state_path = self.root / "state.json"
+        seed = self.capability(price_fen=10, budget_fen=100)
+        seed.submit({"request_id": "r1", "prompt": "seed"})
+        baseline = json.loads(state_path.read_text(encoding="utf-8"))
+
+        def make_corrupt(kind: str) -> dict:
+            snapshot = json.loads(json.dumps(baseline))
+            task = snapshot["tasks"]["r1"]
+            if kind == "unknown_state":
+                task["state"] = "zombie"
+            elif kind == "non_string_state":
+                task["state"] = ["running"]
+            elif kind == "negative_poll":
+                task["poll_count"] = -1
+            elif kind == "boolean_poll":
+                task["poll_count"] = True
+            elif kind == "negative_retry":
+                task["retry_count"] = -1
+            elif kind == "boolean_retry":
+                task["retry_count"] = True
+            elif kind == "poll_exceeds_timeout":
+                task["poll_count"] = seed.timeout_polls + 2
+            elif kind == "events_not_list":
+                task["events"] = "submitted"
+            elif kind == "events_empty":
+                task["events"] = []
+            elif kind == "key_mismatch":
+                task["request_id"] = "different"
+            elif kind == "scheduled_without_fingerprints":
+                task.pop("request_fingerprint")
+                task.pop("semantic_fingerprint")
+            elif kind == "bad_artifact":
+                task["state"] = "succeeded"
+                task["reserved_fen"] = 0
+                task["artifact_ref"] = "artifact://sha256/not-a-digest"
+                snapshot["reserved_fen"] = 0
+                snapshot["spent_fen"] = 0
+            elif kind == "missing_error":
+                task["state"] = "failed"
+                task["reserved_fen"] = 0
+                task.pop("error", None)
+                task["next_poll_at_epoch_ms"] = None
+                snapshot["reserved_fen"] = 0
+                snapshot["spent_fen"] = 0
+            elif kind == "pending_running":
+                task["state"] = "running"
+                task["submission_state"] = "pending"
+            elif kind == "null_submission_state":
+                task["submission_state"] = None
+            elif kind == "pending_without_intent":
+                task["submission_state"] = "pending"
+                task["events"] = ["submitted"]
+            elif kind == "cancel_without_intent":
+                task["cancel_requested"] = True
+            elif kind == "terminal_event_tail":
+                task["state"] = "succeeded"
+                task["reserved_fen"] = 0
+                task["artifact_ref"] = self.store.put(b"terminal-event-tail")
+                task["next_poll_at_epoch_ms"] = None
+                task["events"].append("running")
+                snapshot["reserved_fen"] = 0
+                snapshot["spent_fen"] = seed.price_fen
+            elif kind == "terminal_without_due":
+                task["state"] = "succeeded"
+                task["reserved_fen"] = 0
+                task["artifact_ref"] = self.store.put(b"terminal-without-due")
+                task.pop("next_poll_at_epoch_ms")
+                snapshot["reserved_fen"] = 0
+                snapshot["spent_fen"] = seed.price_fen
+            elif kind == "current_timed_out":
+                task["state"] = "timed_out"
+            else:  # pragma: no cover - protects the test table itself
+                raise AssertionError(kind)
+            return snapshot
+
+        for kind in (
+            "unknown_state", "non_string_state", "negative_poll", "boolean_poll",
+            "negative_retry", "boolean_retry", "poll_exceeds_timeout",
+            "events_not_list", "events_empty", "key_mismatch",
+            "scheduled_without_fingerprints", "bad_artifact",
+            "missing_error", "pending_running",
+            "null_submission_state", "pending_without_intent",
+            "cancel_without_intent", "terminal_event_tail", "terminal_without_due",
+            "current_timed_out",
+        ):
+            with self.subTest(kind=kind):
+                snapshot = make_corrupt(kind)
+                state_path.write_text(
+                    json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+                    encoding="utf-8",
+                )
+                before = state_path.read_bytes()
+                provider = mock.Mock(spec=FakeProvider)
+                with self.assertRaises(ValueError):
+                    TrustedCapabilitySimulator(state_path, self.store, provider)
+                self.assertEqual(provider.mock_calls, [])
+                self.assertEqual(state_path.read_bytes(), before)
+
+    def test_in_memory_task_lifecycle_tamper_is_rejected_before_provider_io(self):
+        provider = mock.Mock(spec=FakeProvider)
+        provider.create.return_value = None
+        cap = self.capability(provider)
+        cap.submit({"request_id": "r1"})
+        provider.reset_mock()
+        before = (self.root / "state.json").read_bytes()
+        cap.state["tasks"]["r1"]["state"] = "zombie"
+
+        for operation in (
+            lambda: cap.submit({"request_id": "r1"}),
+            lambda: cap.poll("r1"),
+            lambda: cap.cancel("r1"),
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported state"):
+                operation()
+        self.assertEqual(provider.mock_calls, [])
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
 
     def test_invalid_download_fails_closed(self):
         provider = FakeProvider({"r1": [{"state": "succeeded", "content": "%%%"}]})

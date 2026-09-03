@@ -177,10 +177,15 @@ class ConcurrentStateUpdateError(RuntimeError):
 class TrustedCapabilitySimulator:
     """Simulates the Rust boundary: persistence, budget, retry, cancellation and artifacts."""
 
+    STATE_FORMAT_FIELD = "state_format"
+    STATE_FORMAT = "trusted-capability-simulator-state/v1"
+    LEGACY_TASK_COMPAT_FIELD = "legacy_lifecycle_compat"
+
     # Keep persisted task states aligned with media-gateway-task-status/v1.  A
     # timeout is a failed task with a machine-readable reason, not a sixth wire
     # status: the Rust gateway exposes bounded polling as a Timeout error.
     TERMINAL = {"succeeded", "failed", "cancelled"}
+    TASK_STATES = frozenset({"queued", "running", *TERMINAL})
     # The simulator's cost and retry limits are part of one durable state
     # snapshot.  They cannot be changed by constructing a new instance after a
     # reservation has been written.  Production policy belongs in the Rust
@@ -246,6 +251,10 @@ class TrustedCapabilitySimulator:
         self.state = self._load()
         state_was_persisted = self._state_fingerprint is not None
         normalized = self._normalize_state()
+        self._state_format_current = self._read_state_format()
+        if state_was_persisted and self._state_format_current:
+            self._validate_current_state_policy_fields()
+        lifecycle_migrated = self._migrate_legacy_task_lifecycle_fields()
         migrated = self._migrate_legacy_timeout_tasks()
         # Retired timeout records no longer own a reservation. Normalize them
         # before deriving a one-time policy price from any live legacy task.
@@ -257,22 +266,25 @@ class TrustedCapabilitySimulator:
         migrated_schedule = self._migrate_legacy_schedule_fields(
             allow_legacy_live_fields=scheduling_policy_migrated,
         )
+        self._validate_task_lifecycle()
         self._validate_state_budget_totals()
         self._validate_scheduling_state()
+        state_format_migrated = self._mark_state_format()
         # Do not create an empty state file merely by constructing a simulator.
         # Its policy is still included in the first snapshot that is actually
         # persisted.  Existing state files, including legacy task-only files,
         # are upgraded immediately so a later process cannot choose a new
         # budget/retry policy for their outstanding work.
         if state_was_persisted and (
-                normalized or policy_migrated or scheduling_policy_migrated or migrated
-                or migrated_submission_state or migrated_schedule):
+                normalized or lifecycle_migrated or policy_migrated or scheduling_policy_migrated or migrated
+                or migrated_submission_state or migrated_schedule or state_format_migrated):
             self._save()
 
     def get_run_checkpoint(self, run_id: str) -> dict[str, Any] | None:
         """Load one resumable simulator-only run checkpoint, if present."""
 
         self._ensure_state_current()
+        self._validate_task_lifecycle()
         checkpoint = self.state["runs"].get(run_id)
         if checkpoint is None:
             return None
@@ -294,6 +306,7 @@ class TrustedCapabilitySimulator:
         """
 
         self._ensure_state_current()
+        self._validate_task_lifecycle()
         checked = validate_run_checkpoint(checkpoint)
         self._validate_checkpoint_task_bindings(checked)
         self._validate_active_request_ownership(checked)
@@ -425,6 +438,7 @@ class TrustedCapabilitySimulator:
         key in the state file.
         """
         self._ensure_state_current()
+        self._validate_task_lifecycle()
         if not isinstance(request, dict):
             raise ValueError("request must be an object")
         request_id = request.get("request_id")
@@ -454,6 +468,7 @@ class TrustedCapabilitySimulator:
                 "request_fingerprint": request_fingerprint,
                 "semantic_fingerprint": semantic_fingerprint,
                 "idempotency_key_fingerprint": idempotency_fingerprint,
+                self.LEGACY_TASK_COMPAT_FIELD: False,
                 "submission_state": "pending",
                 "cancel_requested": False,
                 "next_poll_at_epoch_ms": now_ms,
@@ -486,6 +501,7 @@ class TrustedCapabilitySimulator:
 
         with self._state_write_lock():
             self._ensure_state_current_locked()
+            self._validate_task_lifecycle()
             self._validate_scheduling_policy_state()
             self._validate_scheduling_state()
             task = self._task(request_id)
@@ -506,6 +522,7 @@ class TrustedCapabilitySimulator:
 
         with self._state_write_lock():
             self._ensure_state_current_locked()
+            self._validate_task_lifecycle()
             self._validate_scheduling_policy_state()
             self._validate_scheduling_state()
             task = self._task(request_id)
@@ -526,6 +543,7 @@ class TrustedCapabilitySimulator:
     ) -> dict[str, Any] | None:
         """Run one poll while the caller owns the state write lock."""
 
+        self._validate_task_lifecycle()
         task = self._task(request_id)
         # Validate the durable scheduling fields even for forced ``poll()``.
         # Force mode bypasses the due comparison, not integrity checks; it
@@ -539,6 +557,13 @@ class TrustedCapabilitySimulator:
         # not let a failed cancel transport race into a success/charge.
         if task.get("cancel_requested"):
             raise RuntimeError("simulator task has a pending cancellation intent")
+        # Recovery can observe the provisional pre-provider snapshot from the
+        # timeout attempt itself.  Finalize that durable intent before another
+        # increment; otherwise the next save would exceed the validated counter
+        # bound and leave the task permanently unable to reach its terminal state.
+        if task["poll_count"] == self.timeout_polls + 1:
+            self._finish_timeout(task, lock_held=True)
+            return dict(task)
         if now_ms is None:
             now_ms = self._now_ms()
         if respect_schedule:
@@ -597,7 +622,7 @@ class TrustedCapabilitySimulator:
             self._finish(task, "cancelled", charge=False, lock_held=True)
         elif state in {"transient_error", "failed"}:
             self._retry_or_fail(
-                task, str(response.get("error", state)),
+                task, response.get("error"),
                 now_ms=completed_now, lock_held=True,
             )
         else:
@@ -616,11 +641,17 @@ class TrustedCapabilitySimulator:
 
         return max(started_ms, self._now_ms())
 
-    def _retry_or_fail(self, task: dict[str, Any], error: str, *,
+    def _retry_or_fail(self, task: dict[str, Any], error: Any, *,
                        now_ms: int | None = None,
                        lock_held: bool = False) -> None:
         if now_ms is None:
             now_ms = self._now_ms()
+        # Provider adapters may omit or blank an error detail.  Persist a
+        # stable non-empty cause so a terminal failed task still satisfies the
+        # recovery invariant and does not turn a provider response into an
+        # unwriteable local snapshot.
+        if not isinstance(error, str) or not error.strip():
+            error = "provider_error"
         task["events"].append(f"error:{error}")
         if task["retry_count"] < self.max_retries:
             task["retry_count"] += 1
@@ -637,6 +668,7 @@ class TrustedCapabilitySimulator:
         # cannot observe a pending task and create it after cancellation.
         with self._state_write_lock():
             self._ensure_state_current_locked()
+            self._validate_task_lifecycle()
             self._validate_scheduling_policy_state()
             self._validate_scheduling_state()
             task = self._task(request_id)
@@ -755,6 +787,10 @@ class TrustedCapabilitySimulator:
         """Bind scheduler settings to the durable snapshot exactly once."""
 
         if "scheduling_policy" not in self.state:
+            if self._state_format_current:
+                raise ValueError(
+                    "current simulator state requires scheduling_policy"
+                )
             # A scheduler-aware task proves that this snapshot was already
             # written by a newer format.  Rebinding a missing policy in that
             # case could silently replace a deleted/tampered policy with
@@ -850,6 +886,19 @@ class TrustedCapabilitySimulator:
         """
 
         if "execution_policy" not in self.state:
+            if self._state_format_current:
+                raise ValueError(
+                    "current simulator state requires execution_policy"
+                )
+            # The scheduler was introduced after the execution policy.  A
+            # state that already persisted scheduler configuration cannot be
+            # an execution-policy-era legacy snapshot, so rebinding its
+            # missing budget/retry controls from caller defaults would weaken
+            # a partially written or hand-edited state.
+            if "scheduling_policy" in self.state:
+                raise ValueError(
+                    "simulator execution_policy is required for scheduled tasks"
+                )
             legacy_price = self._legacy_active_reservation_price()
             requested_price = requested.get("price_fen")
             if (legacy_price is not None and requested_price is not None
@@ -951,6 +1000,163 @@ class TrustedCapabilitySimulator:
             raise ValueError("simulator state budget totals exceed execution policy")
 
     @staticmethod
+    def _validate_task_digest(value: Any, field: str) -> None:
+        if (not isinstance(value, str) or len(value) != 64
+                or any(character not in "0123456789abcdef" for character in value)):
+            raise ValueError(f"simulator task {field} must be a lowercase SHA-256 digest")
+
+    def _validate_task_lifecycle(self) -> None:
+        """Reject task snapshots that cannot safely resume provider work.
+
+        The simulator state has no external schema because it predates the
+        durable run journal.  Its lifecycle fields nevertheless decide whether
+        a recovery may cross create/poll/cancel boundaries.  Validate them
+        together rather than letting malformed counters or an unknown state
+        fall through to a provider call.  Missing legacy fields are filled by
+        ``_migrate_legacy_task_lifecycle_fields`` before this method runs.
+        """
+
+        tasks = self.state.get("tasks")
+        if not isinstance(tasks, dict):
+            raise ValueError("simulator state tasks must be an object")
+        if self._state_format_current:
+            self._validate_state_format()
+        for task_id, task in tasks.items():
+            if not isinstance(task_id, str) or not task_id:
+                raise ValueError("simulator task key must be a non-empty string")
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            if (self._state_format_current
+                    and self.LEGACY_TASK_COMPAT_FIELD not in task):
+                raise ValueError(
+                    "current simulator task lifecycle compatibility is required"
+                )
+            legacy_task = task.get(self.LEGACY_TASK_COMPAT_FIELD, False)
+            if not isinstance(legacy_task, bool):
+                raise ValueError("simulator task lifecycle compatibility must be boolean")
+            if task.get("request_id") != task_id:
+                raise ValueError("simulator task key does not match request_id")
+            state = task.get("state")
+            if not isinstance(state, str) or state not in self.TASK_STATES:
+                raise ValueError("simulator task has an unsupported state")
+            legacy_terminal_record = (
+                legacy_task
+                and state in self.TERMINAL
+                and "request_fingerprint" not in task
+                and "semantic_fingerprint" not in task
+                and "next_poll_at_epoch_ms" not in task
+            )
+            for field in ("poll_count", "retry_count"):
+                value = task.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(
+                        f"simulator task {field} must be a non-negative integer"
+                    )
+            if task["retry_count"] > task["poll_count"]:
+                raise ValueError("simulator task retry_count cannot exceed poll_count")
+            if task["retry_count"] > self.max_retries and not legacy_terminal_record:
+                raise ValueError("simulator task retry_count exceeds execution policy")
+            if task["poll_count"] > self.timeout_polls + 1 and not legacy_terminal_record:
+                raise ValueError("simulator task poll_count exceeds timeout policy")
+            events = task.get("events")
+            if (not isinstance(events, list)
+                    or any(not isinstance(event, str) or not event for event in events)):
+                raise ValueError("simulator task events must be a list of non-empty strings")
+            # Earliest terminal snapshots did not always retain an artifact or
+            # error.  They also predate request fingerprints, so that absence is
+            # the only durable provenance available for this read-only legacy
+            # exception.  New task records always include both fingerprints and
+            # therefore cannot use a hand-added marker to bypass validation.
+            artifact_ref = task.get("artifact_ref")
+            if artifact_ref is not None:
+                try:
+                    artifact_sha256_from_ref(artifact_ref)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("simulator task artifact_ref is invalid") from exc
+            if state != "succeeded" and artifact_ref is not None:
+                raise ValueError("only a succeeded simulator task may retain an artifact_ref")
+            if state == "succeeded" and artifact_ref is None and not legacy_terminal_record:
+                raise ValueError("succeeded simulator task must retain an artifact_ref")
+            submission_state = task.get("submission_state")
+            if (not isinstance(submission_state, str)
+                    or submission_state not in {"pending", "submitted"}):
+                raise ValueError("simulator task has invalid submission_state")
+            if (submission_state == "pending"
+                    and state not in {"queued", "cancelled"}):
+                raise ValueError("pending simulator submission has an invalid task state")
+            if not isinstance(task.get("cancel_requested"), bool):
+                raise ValueError("simulator task cancel_requested must be boolean")
+            fingerprints = ("request_fingerprint", "semantic_fingerprint")
+            present_fingerprints = [field for field in fingerprints if field in task]
+            if present_fingerprints and len(present_fingerprints) != len(fingerprints):
+                raise ValueError("simulator task request fingerprints are incomplete")
+            if not legacy_task and len(present_fingerprints) != len(fingerprints):
+                raise ValueError("current simulator task requires request fingerprints")
+            if present_fingerprints and not events:
+                raise ValueError("current simulator task events must not be empty")
+            for field in present_fingerprints:
+                self._validate_task_digest(task[field], field)
+            if "idempotency_key_fingerprint" in task:
+                key_fingerprint = task["idempotency_key_fingerprint"]
+                if not present_fingerprints:
+                    raise ValueError(
+                        "simulator task idempotency key requires request fingerprints"
+                    )
+                if key_fingerprint is not None:
+                    self._validate_task_digest(key_fingerprint, "idempotency_key_fingerprint")
+            elif not legacy_task:
+                raise ValueError(
+                    "current simulator task requires idempotency_key_fingerprint"
+                )
+            # Current tasks are created with a durable due time as well as
+            # request fingerprints.  For that format, retain the minimal
+            # event facts that fence the external side-effect boundaries.  Do
+            # not apply this grammar to predecessor snapshots: their event
+            # list predates the durable submission/cancellation intent.
+            current_task_events = not legacy_task
+            if current_task_events:
+                has_submission_intent = "submission_intent" in events
+                has_submitted = "submitted" in events
+                has_cancel_intent = "cancel_intent" in events
+                if (submission_state == "pending"
+                        and not has_submission_intent):
+                    raise ValueError(
+                        "pending simulator submission must retain submission_intent"
+                    )
+                if submission_state == "pending" and has_submitted:
+                    raise ValueError(
+                        "pending simulator submission cannot retain submitted event"
+                    )
+                if submission_state == "submitted" and not has_submitted:
+                    raise ValueError(
+                        "submitted simulator task must retain submitted event"
+                    )
+                if task["cancel_requested"] and not has_cancel_intent:
+                    raise ValueError(
+                        "cancel-requested simulator task must retain cancel_intent"
+                    )
+                if not task["cancel_requested"] and has_cancel_intent:
+                    raise ValueError(
+                        "simulator task cancel intent does not match cancel_requested"
+                    )
+                if (task["cancel_requested"] and state in self.TERMINAL
+                        and state != "cancelled"):
+                    raise ValueError(
+                        "cancel-requested simulator task has an invalid terminal state"
+                    )
+                if state in self.TERMINAL and events[-1] != state:
+                    raise ValueError(
+                        "terminal simulator task event stream must end with its state"
+                    )
+            error = task.get("error")
+            if state == "failed":
+                if ((not isinstance(error, str) or not error)
+                        and not legacy_terminal_record):
+                    raise ValueError("failed simulator task must retain a non-empty error")
+            elif error is not None:
+                raise ValueError("only a failed simulator task may retain an error")
+
+    @staticmethod
     def _canonical_sha256(value: Any) -> str:
         """Return a stable digest for JSON-safe data without retaining its contents."""
         try:
@@ -993,6 +1199,7 @@ class TrustedCapabilitySimulator:
 
     def _dispatch_pending_task_locked(self, request_id: str) -> dict[str, Any]:
         self._ensure_state_current_locked()
+        self._validate_task_lifecycle()
         self._validate_scheduling_policy_state()
         self._validate_scheduling_state()
         task = self._task(request_id)
@@ -1168,6 +1375,139 @@ class TrustedCapabilitySimulator:
             raise ValueError("simulator state has invalid top-level fields")
         return changed
 
+    def _read_state_format(self) -> bool:
+        """Return whether a snapshot already declares the current local format.
+
+        An absent marker is the only supported compatibility path for snapshots
+        written before lifecycle validation existed.  A present but different
+        marker is not guessed or downgraded.
+        """
+
+        if self.STATE_FORMAT_FIELD not in self.state:
+            return False
+        if self.state[self.STATE_FORMAT_FIELD] != self.STATE_FORMAT:
+            raise ValueError("simulator state has an unsupported format")
+        return True
+
+    def _mark_state_format(self) -> bool:
+        """Persist the current format marker after a successful legacy migration."""
+
+        if self._state_format_current:
+            return False
+        self.state[self.STATE_FORMAT_FIELD] = self.STATE_FORMAT
+        self._state_format_current = True
+        return True
+
+    def _validate_state_format(self) -> None:
+        if self.state.get(self.STATE_FORMAT_FIELD) != self.STATE_FORMAT:
+            raise ValueError("simulator state format changed after recovery")
+
+    def _validate_current_state_policy_fields(self) -> None:
+        if ("execution_policy" not in self.state
+                or "scheduling_policy" not in self.state):
+            raise ValueError(
+                "current simulator state requires execution_policy and scheduling_policy"
+            )
+
+    def _migrate_legacy_task_lifecycle_fields(self) -> bool:
+        """Migrate fields that older task snapshots could safely omit.
+
+        The original simulator persisted a task only after ``create`` returned,
+        so an old task is known to have a dispatched submission and no
+        cancellation intent.  Those two facts are the only lifecycle facts we
+        can infer without replaying a provider call.  Each migrated task keeps
+        an explicit compatibility marker; new tasks are never allowed to use
+        this path merely because some of their fields were deleted.
+        """
+
+        changed = False
+        # The due-time scheduler is the last predecessor format before this
+        # explicit marker.  Unversioned snapshots without it keep compatibility
+        # task markers; scheduler-aware snapshots are validated as current.
+        legacy_snapshot = (
+            not self._state_format_current
+            and "scheduling_policy" not in self.state
+        )
+        for task_id, task in self.state["tasks"].items():
+            if not isinstance(task_id, str) or not task_id:
+                raise ValueError("simulator task key must be a non-empty string")
+            if not isinstance(task, dict):
+                raise ValueError("simulator task must be an object")
+            if self._state_format_current:
+                legacy_task = task.get(self.LEGACY_TASK_COMPAT_FIELD)
+                if not isinstance(legacy_task, bool):
+                    raise ValueError(
+                        "current simulator task lifecycle compatibility is required"
+                    )
+            else:
+                if self.LEGACY_TASK_COMPAT_FIELD in task:
+                    raise ValueError(
+                        "unversioned simulator task cannot declare lifecycle compatibility"
+                    )
+                legacy_task = legacy_snapshot
+                task[self.LEGACY_TASK_COMPAT_FIELD] = legacy_task
+                changed = True
+            # The key is the only durable ownership identifier.  Never infer a
+            # missing request_id from it: a truncated or hand-edited record must
+            # stop before any provider I/O.
+            if task.get("request_id") != task_id:
+                raise ValueError("simulator task key does not match request_id")
+            state = task.get("state")
+            if (not isinstance(state, str)
+                    or (state not in self.TASK_STATES
+                        and not (legacy_task and not self._state_format_current
+                                 and state == "timed_out"))):
+                raise ValueError("simulator task has an unsupported state")
+            # Historical task-only snapshots did not always carry these
+            # counters/journal fields.  Their absence is safe to represent as
+            # an untouched task (zero attempts, no observed events), but an
+            # explicitly present malformed value is never repaired.  Once the
+            # state format marker is present, only explicitly marked historical
+            # tasks retain this compatibility path.
+            if legacy_task:
+                for field in ("poll_count", "retry_count"):
+                    if field not in task:
+                        task[field] = 0
+                        changed = True
+                if "events" not in task:
+                    task["events"] = []
+                    changed = True
+                if "artifact_ref" not in task:
+                    task["artifact_ref"] = None
+                    changed = True
+            if "poll_count" in task:
+                value = task["poll_count"]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(
+                        "simulator task poll_count must be a non-negative integer"
+                    )
+            if "retry_count" in task:
+                value = task["retry_count"]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(
+                        "simulator task retry_count must be a non-negative integer"
+                    )
+            if "events" in task and not isinstance(task["events"], list):
+                raise ValueError("simulator task events must be a list")
+            if "artifact_ref" not in task:
+                raise ValueError("simulator task artifact_ref is required")
+
+            # ``submission_state`` and ``cancel_requested`` were introduced by
+            # the durable outbox/cancellation work.  Only explicitly marked
+            # historical tasks may receive their compatibility defaults.
+            if "submission_state" not in task:
+                if not legacy_task:
+                    raise ValueError("simulator task submission_state is required")
+                task["submission_state"] = "submitted"
+                changed = True
+            if "cancel_requested" not in task:
+                if not legacy_task:
+                    raise ValueError("simulator task cancel_requested is required")
+                task["cancel_requested"] = False
+                changed = True
+
+        return changed
+
     def _migrate_legacy_submission_states(self) -> bool:
         """Mark old persisted tasks as already dispatched.
 
@@ -1181,11 +1521,11 @@ class TrustedCapabilitySimulator:
         for task in self.state["tasks"].values():
             if not isinstance(task, dict):
                 raise ValueError("simulator task must be an object")
-            submission_state = task.get("submission_state")
-            if submission_state is None:
+            if "submission_state" not in task:
                 task["submission_state"] = "submitted"
                 changed = True
-            elif submission_state not in {"pending", "submitted"}:
+            elif (not isinstance(task["submission_state"], str)
+                    or task["submission_state"] not in {"pending", "submitted"}):
                 raise ValueError("simulator task has invalid submission_state")
             if "cancel_requested" not in task:
                 task["cancel_requested"] = False
@@ -1213,6 +1553,10 @@ class TrustedCapabilitySimulator:
             if task.get("state") in self.TERMINAL:
                 if field in task:
                     self._validate_poll_timestamp(task[field], terminal=True)
+                elif not task.get(self.LEGACY_TASK_COMPAT_FIELD, False):
+                    raise ValueError(
+                        "simulator terminal task next_poll_at_epoch_ms is required"
+                    )
                 continue
             if field not in task:
                 if not allow_legacy_live_fields:
@@ -1247,8 +1591,13 @@ class TrustedCapabilitySimulator:
                 raise ValueError("simulator task must be an object")
             terminal = task.get("state") in self.TERMINAL
             if field not in task:
-                if terminal:
+                if (terminal
+                        and task.get(self.LEGACY_TASK_COMPAT_FIELD, False)):
                     continue
+                if terminal:
+                    raise ValueError(
+                        "simulator terminal task next_poll_at_epoch_ms is required"
+                    )
                 raise ValueError(
                     "simulator live task next_poll_at_epoch_ms is required"
                 )
@@ -1262,6 +1611,13 @@ class TrustedCapabilitySimulator:
                 raise ValueError("simulator task must be an object")
             if task.get("state") != "timed_out":
                 continue
+            # ``timed_out`` predates the durable execution and scheduling
+            # policies.  Once either policy exists, accepting this retired
+            # token would silently repair a current-format partial write (or
+            # tampering) instead of rejecting it before state publication.
+            if ("execution_policy" in self.state
+                    or "scheduling_policy" in self.state):
+                raise ValueError("simulator task has an unsupported state")
             reservation = task.get("reserved_fen", 0)
             reserved_total = self.state.get("reserved_fen", 0)
             if (isinstance(reservation, bool) or not isinstance(reservation, int)
@@ -1307,6 +1663,7 @@ class TrustedCapabilitySimulator:
             raise ConcurrentStateUpdateError(
                 "simulator state changed; recreate or retry from the current state"
             )
+        self._validate_task_lifecycle()
         self._validate_scheduling_policy_state()
         self._validate_state_budget_totals()
         self._validate_scheduling_state()

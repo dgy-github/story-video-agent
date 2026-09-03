@@ -35,6 +35,29 @@ task 已带 due 却缺 policy、已声明策略却缺 live due 或 terminal due 
 最终提交和远端运行状态必须以写入时及后续工作树测试、Git 和 CI 的新证据为准；本条历史记录本身不替代
 这些证据，也不表示已经部署。
 
+2026-09-02 task lifecycle 恢复加固：`TrustedCapabilitySimulator` 现在将每个持久 task 作为一个完整的
+生命周期快照校验：task key/request ID、状态枚举、poll/retry 非负整数与重试上限、event 列表、
+submission/cancel 状态、artifact/error 终态绑定以及 request/idempotency fingerprint 均须一致。损坏的当前格式
+snapshot 会在构造恢复、submit/poll/cancel、checkpoint 写入、pending create 重放和 state 发布前 fail-closed，
+不触达 fake provider 且不改写原文件；provider 缺失失败文本统一存为稳定的 `provider_error`，避免写入无法恢复的
+failed task。只有没有 `execution_policy` 和 `scheduling_policy` 的最早 task-only state 可一次性迁移可推导的
+零计数/空 events/空 artifact/已提交且未取消标记，带任一策略的删字段则拒绝。回归覆盖未知状态、key/request ID
+不一致、负/布尔计数、畸形 events、非法 artifact、缺失 error、pending+running、null submission state 与内存
+篡改的零 provider-I/O/原文件不变；这仍只是同机 JSON simulator 的恢复不变量，不是 Rust 数据库事务、outbox、
+lease、真实 provider 或线上 exactly-once 证明。
+
+同轮补充的 downgrade/事件边界：已声明 `scheduling_policy` 却删除 `execution_policy` 的 state 不能以调用方
+默认预算、重试或超时策略重绑；有任一持久策略的 `timed_out` 也不再静默迁移。带 request/idempotency
+fingerprint 和 due 的当前 task 必须保存 submission/cancel intent，terminal event 必须以 task state 收尾，且
+`poll_count` 不得超过可由 timeout 流程产生的上界。完整 event grammar、artifact 存在性/下载完整性恢复验证、
+跨机器篡改检测与真正 Rust outbox 仍未实现或验证。
+
+本次提交前的当前工作树本地验证：`python -m unittest discover -s tests -p "test_*.py"` 为 226 passed、2
+skipped（未设置 `MICROCODEX_MAIN_CONTRACTS`，故跨仓 Rust contract parity 只在本地跳过；CI 会显式 checkout
+并设置该路径）；`python -m compileall -q story_video_agent tests`、contracts JSON Schema 检查、Git diff
+空白检查和仅文件名输出的明显 secret-assignment 扫描均通过。未运行远端 GitHub Actions，未调用真实 Wan/可灵，
+未部署。
+
 2026-09-02 执行前完整 pipeline 预检：新增纯 `validate_video_pipeline()`，在同步模拟执行、artifact
 模拟执行以及 active/new run 的取消意图落盘前强制运行。它要求固定四阶段顺序，校验 crop/supplement/quality/
 fine 到 coarse request 的绑定、质量门禁和 retry history、路由/tier/project、补段范围、v2 companion control
@@ -46,3 +69,4 @@ plan 以及 coarse/fine 的不可变图片与 story span 一致性。v1 根级 s
 immutable pipeline hash 冲突诊断优先级。回归覆盖缺失阶段字段、错误 source link、失败质量却伪造 fine、替换
 fine 的图片来源和 malformed cancel 零副作用。该验证只证明 Python 本地模拟边界，不证明真实 Wan/可灵、Rust、
 质量模型、远端 CI 或部署已经运行。
+2026-09-03 MiniMax H3 本地 ComfyUI 适配：新增 `build_minimax_h3_workflow()`，按部署约定生成 5 秒 480p T2V graph，支持 turbo/非 turbo；`ComfyUIAdapter` 增加可选 token 查询参数并覆盖提交、历史、取消、下载。仅以 fake HTTP/结构测试验证，未调用真实 GPU 服务、未验证公网 endpoint、未部署。

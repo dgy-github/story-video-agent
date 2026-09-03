@@ -52,6 +52,18 @@ live task，则唯一的历史预留额会成为首次固定单价；显式价�
 重定价。旧 task-only snapshot 会在首次恢复时迁移这组策略并原子重发。该 policy 不属于公开
 Rust/provider JSON 契约，生产实现仍须把价格目录、账本和策略版本放进 Rust 的事务边界。
 
+恢复还会把每个 task 当作一个完整的生命周期快照校验：map key 必须与 `request_id` 一致，状态只能是
+`queued`、`running`、`succeeded`、`failed` 或 `cancelled`，`poll_count`/`retry_count` 必须是受当前策略
+约束的非负整数，events 只能是非空字符串列表；submission/cancel 状态、artifact、失败原因和请求/幂等
+fingerprint 也必须与任务终态相容。未知状态、负/布尔计数、畸形事件或空的当前格式字段会在恢复、提交、
+轮询、取消、checkpoint 写入和 state 发布前 fail-closed，不会调用 provider 或重写损坏文件。没有
+`execution_policy` 和 `scheduling_policy` 的最早 task-only snapshot 仅一次性补足可推导的零计数、空 events、
+空 artifact 和已提交/未取消标记；带任一持久策略的 snapshot 缺字段则不猜测性修复。
+尤其是 scheduler 已存在而 execution policy 缺失时，恢复会拒绝，而不会以调用方默认预算、重试或超时策略
+重绑；带任一持久策略的 retired `timed_out` token 也会被当作损坏的当前格式。带 request/idempotency
+fingerprint 与 due time 的当前 task 还须保留 submission/cancel intent，并以对应 terminal state 结束 event
+流。这只是最小生命周期语义校验，不替代版本化 event schema 或外部篡改检测。
+
 ### 本地 durable due-time 调度
 
 非阻塞轮询层不扩展字段严格匹配的 `execution_policy`，而是在同一 JSON snapshot 中独立固定：
@@ -148,7 +160,9 @@ exactly-once 的证据。
 ## 证据
 
 本次加固的回归包含：原子 artifact/state 发布失败清理、create 响应丢失后的 intent 恢复、旧
-快照 submit/cancel 拒绝、submit/cancel 交错、poll/cancel 交错、旧状态字段迁移，以及调度层的
+快照 submit/cancel 拒绝、submit/cancel 交错、poll/cancel 交错、旧状态字段迁移，以及当前格式 task 的
+未知状态、ID 不一致、负/布尔计数、畸形 events/artifact、缺失 failure detail 和非法 submission 状态在
+provider 零 I/O、原 state 零改写下 fail-closed；调度层还覆盖
 到期前零 provider I/O/零 state 改写、恰好到期的一次 poll、provider 返回后的 interval 与 capped
 exponential backoff、transport error 后重启的 due 保留、所有 terminal 路径清理 due、legacy
 迁移和损坏 snapshot 的 fail-closed 行为。验证命令：

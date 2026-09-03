@@ -32,7 +32,7 @@ class ComfyUIAdapter:
         *(f"LPT{number}" for number in range(1, 10)),
     })
 
-    def __init__(self, base_url: str, *, timeout: float = 10.0,
+    def __init__(self, base_url: str, *, timeout: float = 10.0, token: str | None = None,
                  max_response_bytes: int = 2 * 1024 * 1024,
                  max_download_bytes: int = 512 * 1024 * 1024):
         if not isinstance(base_url, str):
@@ -64,6 +64,9 @@ class ComfyUIAdapter:
         self.timeout = float(timeout)
         self.max_response_bytes = max_response_bytes
         self.max_download_bytes = max_download_bytes
+        if token is not None and not isinstance(token, str):
+            raise ValueError("ComfyUI token must be a string")
+        self.token = token
         # urllib follows redirects by default.  This adapter intentionally
         # fails closed instead of allowing a workflow/history result to route
         # a request away from the explicit ComfyUI deployment.
@@ -149,6 +152,9 @@ class ComfyUIAdapter:
             raise ValueError("invalid ComfyUI output type")
 
     def _call(self, method: str, path: str, payload=None):
+        if self.token is not None:
+            separator = "&" if "?" in path else "?"
+            path = f"{path}{separator}token={http_parse.quote(self.token, safe='')}"
         data = None if payload is None else json.dumps(payload).encode()
         req = http_request.Request(self.base_url + path, data=data, method=method,
                                    headers={"Content-Type": "application/json"})
@@ -277,7 +283,8 @@ class ComfyUIAdapter:
             "subfolder": subfolder,
             "type": folder_type,
         })
-        req = http_request.Request(self.base_url + f"/view?{canonical_query}", method="GET")
+        token_query = "" if self.token is None else f"&token={http_parse.quote(self.token, safe='')}"
+        req = http_request.Request(self.base_url + f"/view?{canonical_query}{token_query}", method="GET")
         try:
             with self._opener.open(req, timeout=self.timeout) as response:
                 return self._read_limited(response, self.max_download_bytes)

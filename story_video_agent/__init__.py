@@ -7,7 +7,7 @@ from .execution import (ArtifactStore, ConcurrentStateUpdateError, FakeProvider,
                         cancel_simulated_artifact_pipeline,
                         run_simulated_artifact_pipeline, run_simulated_pipeline)
 from .http_adapter import ComfyUIAdapter
-from .comfy_workflow import build_video_workflow
+from .comfy_workflow import build_video_workflow, build_minimax_h3_workflow
 from .media_ffmpeg import FFmpegMediaProcessor
 from .rust_bridge import (append_generation_request, normalize_gateway_task_status,
                           prepare_rust_execution, CONTROL_PLAN_CAPABILITY)
@@ -49,6 +49,7 @@ __all__ = ["VideoPromptWorkflow", "build_provider_intent", "map_provider_status"
            "cancel_simulated_artifact_pipeline"]
 __all__.append("ComfyUIAdapter")
 __all__.append("build_video_workflow")
+__all__.append("build_minimax_h3_workflow")
 __all__.append("FFmpegMediaProcessor")
 __all__.extend(["append_generation_request", "normalize_gateway_task_status",
                 "prepare_rust_execution", "CONTROL_PLAN_CAPABILITY"])
